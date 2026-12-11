@@ -9,7 +9,7 @@ import type {
 import { resolveExtensionDescriptor, resolveMessageDescriptor } from "./registry.js";
 import { ExtensionSet } from "./extensions.js";
 
-export const unknownFieldsSymbol: unique symbol = Symbol.for("proto-ts.unknown-fields") as never;
+export const unknownFieldsSymbol: unique symbol = Symbol.for("proto-buffers.unknown-fields") as never;
 
 export interface MessageWithUnknownFields {
   [unknownFieldsSymbol]?: readonly Uint8Array[];

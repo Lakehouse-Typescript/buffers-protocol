@@ -453,7 +453,7 @@ test("generates typed extension identifiers and registers extensions across modu
     }
     const usagePath = join(directory, "usage.ts");
     await writeFile(usagePath, `
-      import { getExtensionValue } from "proto-ts/runtime";
+      import { getExtensionValue } from "proto-buffers/runtime";
       import { Envelope, protobufSchema } from "./base_pb.js";
       import { extension_extension_trace } from "./extensions_pb.js";
       const envelope = Envelope.create({ id: 4 });
