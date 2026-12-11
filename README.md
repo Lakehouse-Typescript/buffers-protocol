@@ -1,4 +1,4 @@
-# proto-buffers
+# buffers-protocol
 
 Protocol Buffers for TypeScript and JavaScript: a schema compiler, typed
 generator, runtime, and `protoc` plugin for Proto2, Proto3, and Editions.
@@ -10,7 +10,7 @@ range stays precise.
 ## Install
 
 ```sh
-npm install proto-buffers
+npm install buffers-protocol
 ```
 
 ## Development
@@ -32,7 +32,7 @@ the request includes source information.
 Use the CLI to generate bindings directly from source files:
 
 ```sh
-npm exec -- proto-buffers generate --proto-path proto --out-dir generated proto/api.proto
+npm exec -- buffers-protocol generate --proto-path proto --out-dir generated proto/api.proto
 ```
 
 The npm package exposes the `protoc-gen-protobuf-typescript` plugin. When its

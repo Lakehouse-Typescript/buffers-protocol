@@ -1,14 +1,14 @@
 {
-  "name": "proto-buffers",
+  "name": "buffers-protocol",
   "version": "0.1.0",
   "description": "A typed Protocol Buffers compiler and runtime for TypeScript and JavaScript.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Lakehouse-Typescript/proto-buffers.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/buffers-protocol.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/proto-buffers#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/buffers-protocol#readme",
   "bugs": {
-    "url": "https://github.com/Lakehouse-Typescript/proto-buffers/issues"
+    "url": "https://github.com/Lakehouse-Typescript/buffers-protocol/issues"
   },
   "keywords": [
     "protobuf",
@@ -56,7 +56,7 @@
   },
   "bin": {
     "protoc-gen-protobuf-typescript": "dist/protoc-gen.js",
-    "proto-buffers": "dist/cli.js"
+    "buffers-protocol": "dist/cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

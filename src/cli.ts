@@ -28,7 +28,7 @@ async function main(args: readonly string[]): Promise<void> {
     return;
   }
   if (args.includes("--version")) {
-    process.stdout.write("proto-buffers 0.1.0\n");
+    process.stdout.write("buffers-protocol 0.1.0\n");
     return;
   }
   const options = parseArguments(args);
@@ -56,8 +56,8 @@ function parseArguments(args: readonly string[]): CliOptions {
   const inputs: string[] = [];
   const protoPaths: string[] = [];
   let outDir = process.cwd();
-  let runtimeModule = "proto-buffers/runtime";
-  let schemaModule = "proto-buffers";
+  let runtimeModule = "buffers-protocol/runtime";
+  let schemaModule = "buffers-protocol";
   let suffix = "_pb.ts";
   let includeSourceOptions = false;
   let readOptions = true;
@@ -201,16 +201,16 @@ function isNotFound(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ENOENT";
 }
 
-const helpText = `proto-buffers generates typed bindings from Protocol Buffers schemas.
+const helpText = `buffers-protocol generates typed bindings from Protocol Buffers schemas.
 
 Usage:
-  proto-buffers generate [options] <file.proto>...
+  buffers-protocol generate [options] <file.proto>...
 
 Options:
   -I, --proto_path <path>    Add a directory for source files and imports
   -o, --out_dir <path>       Write generated files under this directory
-      --runtime-module <id>  Runtime module import (default: proto-buffers/runtime)
-      --schema-module <id>   Type module import (default: proto-buffers)
+      --runtime-module <id>  Runtime module import (default: buffers-protocol/runtime)
+      --schema-module <id>   Type module import (default: buffers-protocol)
       --suffix <suffix>      Generated file suffix (default: _pb.ts)
       --include-source-options[=true|false]
                              Keep RETENTION_SOURCE options in generated descriptors

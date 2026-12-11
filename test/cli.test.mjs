@@ -170,7 +170,7 @@ test("CLI resolves option imports and filters source-retained options from gener
 test("CLI help describes generation options", () => {
   const result = spawnSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /proto-buffers generates typed bindings/);
+  assert.match(result.stdout, /buffers-protocol generates typed bindings/);
   assert.match(result.stdout, /--proto_path/);
   assert.match(result.stdout, /--include-source-options\[=true\|false\]/);
 });
@@ -201,7 +201,7 @@ test("CLI reports legacy ProtoJSON collisions as warnings", async () => {
 test("CLI reports its version and validates option syntax", () => {
   const version = spawnSync(process.execPath, [cliPath, "--version"], { encoding: "utf8" });
   assert.equal(version.status, 0);
-  assert.match(version.stdout, /^proto-buffers \d+\.\d+\.\d+\n$/);
+  assert.match(version.stdout, /^buffers-protocol \d+\.\d+\.\d+\n$/);
 
   const noInputs = spawnSync(process.execPath, [cliPath], { encoding: "utf8" });
   assert.notEqual(noInputs.status, 0);
