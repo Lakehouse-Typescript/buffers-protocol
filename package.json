@@ -55,8 +55,8 @@
     }
   },
   "bin": {
-    "protoc-gen-protobuf-typescript": "./dist/protoc-gen.js",
-    "proto-ts": "./dist/cli.js"
+    "protoc-gen-protobuf-typescript": "dist/protoc-gen.js",
+    "proto-ts": "dist/cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
