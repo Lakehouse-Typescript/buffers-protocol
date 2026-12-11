@@ -1,0 +1,72 @@
+{
+  "name": "proto-ts",
+  "version": "0.1.0",
+  "description": "A typed Protocol Buffers compiler and runtime for TypeScript and JavaScript.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/proto-ts.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/proto-ts#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/proto-ts/issues"
+  },
+  "keywords": [
+    "protobuf",
+    "protocol-buffers",
+    "typescript",
+    "protoc",
+    "compiler",
+    "code-generation",
+    "serialization"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "third_party/protobuf/LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./compiler": {
+      "types": "./dist/compiler/index.d.ts",
+      "import": "./dist/compiler/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "import": "./dist/runtime/index.js"
+    },
+    "./codegen": {
+      "types": "./dist/codegen/index.d.ts",
+      "import": "./dist/codegen/index.js"
+    },
+    "./plugin": {
+      "types": "./dist/plugin/index.d.ts",
+      "import": "./dist/plugin/index.js"
+    }
+  },
+  "bin": {
+    "protoc-gen-protobuf-typescript": "./dist/protoc-gen.js",
+    "proto-ts": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "coverage": "npm run build && node --experimental-test-coverage --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3"
+  }
+}
