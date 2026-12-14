@@ -115,7 +115,9 @@ test("applies last-wins semantics to duplicate field spellings and oneof values"
   assert.deepEqual(Object.keys(value.counts), []);
   assert.deepEqual(value.choice, { case: "second", value: "last" });
 
-  const cleared = parseMessageJson(descriptors, "Fields", `{"first":"set","second":null}`);
+  const preserved = parseMessageJson(descriptors, "Fields", `{"first":"set","second":null}`);
+  assert.deepEqual(preserved.choice, { case: "first", value: "set" });
+  const cleared = parseMessageJson(descriptors, "Fields", `{"first":"set","first":null}`);
   assert.equal(cleared.choice, undefined);
   const objectInput = fromJson(descriptors, "Fields", { explicitValue: 1, explicit_value: 2, first: "a", second: "b" });
   assert.equal(objectInput.explicitValue, 2);

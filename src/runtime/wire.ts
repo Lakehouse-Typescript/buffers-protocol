@@ -238,7 +238,7 @@ class Reader {
 export function encodeMessage(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: MessageValue | Record<string, unknown>,
+  value: object,
   options: EncodeOptions = {},
 ): Uint8Array {
   const descriptor = resolveMessageDescriptor(schema, message);
@@ -251,7 +251,7 @@ export function encodeMessage(
   return writer.finish();
 }
 
-export function decodeMessage<T extends Record<string, unknown> = Record<string, unknown>>(
+export function decodeMessage<T extends object = Record<string, unknown>>(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
   bytes: Uint8Array,
@@ -273,9 +273,10 @@ export function decodeMessage<T extends Record<string, unknown> = Record<string,
 export function createMessage(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  initial: Record<string, unknown> = {},
+  initial: object = {},
 ): MessageValue {
   const descriptor = resolveMessageDescriptor(schema, message);
+  const initialValue = requireMessage(initial, descriptor.fullName);
   const result = Object.create(null) as MessageValue;
   setOwn(result, "$extensions", new ExtensionSet(descriptor.fullName));
   for (const field of descriptor.fields) {
@@ -284,7 +285,7 @@ export function createMessage(
     else if (field.label === "repeated") setOwn(result, field.propertyName, []);
     else if (field.presence === "implicit") setOwn(result, field.propertyName, defaultValue(schema, field));
   }
-  const initialExtensions = initial.$extensions;
+  const initialExtensions = initialValue.$extensions;
   if (initialExtensions !== undefined) {
     const sourceExtensions = getExtensionSet({ $extensions: initialExtensions });
     if (sourceExtensions === undefined || sourceExtensions.extendee !== descriptor.fullName) {
@@ -293,10 +294,10 @@ export function createMessage(
     const targetExtensions = getExtensionSet(result)!;
     for (const [extension, value] of sourceExtensions) targetExtensions.set(extension, value);
   }
-  for (const [key, value] of Object.entries(initial)) {
+  for (const [key, value] of Object.entries(initialValue)) {
     if (key !== "$extensions") setOwn(result, key, value);
   }
-  const unknown = readUnknownFields(initial as MessageValue);
+  const unknown = readUnknownFields(initialValue);
   if (unknown.length > 0) setUnknownFields(result, unknown);
   return result;
 }
@@ -304,7 +305,7 @@ export function createMessage(
 export function getFieldValue(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: Record<string, unknown>,
+  value: object,
   fieldName: string,
 ): unknown {
   const descriptor = resolveMessageDescriptor(schema, message);
@@ -320,7 +321,7 @@ export function getFieldValue(
 export function hasField(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: Record<string, unknown>,
+  value: object,
   fieldName: string,
 ): boolean {
   const descriptor = resolveMessageDescriptor(schema, message);
@@ -333,7 +334,7 @@ export function hasField(
 export function clearField(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: Record<string, unknown>,
+  value: object,
   fieldName: string,
 ): void {
   const descriptor = resolveMessageDescriptor(schema, message);
@@ -375,7 +376,7 @@ export function getExtensionValue<Extendee extends string, Value>(
 export function isInitialized(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: Record<string, unknown>,
+  value: object,
 ): boolean {
   const descriptor = resolveMessageDescriptor(schema, message);
   const messageValue = requireMessage(value, descriptor.fullName);
@@ -428,16 +429,17 @@ function isInitializedExtensionValue(schema: SchemaDescriptor, field: FieldDescr
   return isInitialized(schema, child, requireMessage(value, child.fullName));
 }
 
-export function cloneMessage<T extends Record<string, unknown>>(
+export function cloneMessage<T extends object>(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
   value: T,
 ): T {
   const descriptor = resolveMessageDescriptor(schema, message);
+  const messageValue = requireMessage(value, descriptor.fullName);
   const cloned = createMessage(schema, descriptor, {});
   for (const field of descriptor.fields) {
     if (field.oneof !== undefined) continue;
-    const current = value[field.propertyName];
+    const current = messageValue[field.propertyName];
     if (current === undefined) continue;
     if (field.mapKeyType !== undefined) {
       const map = Object.create(null) as Record<string, unknown>;
@@ -453,19 +455,19 @@ export function cloneMessage<T extends Record<string, unknown>>(
   }
   for (const [oneofName, fields] of descriptor.oneofs) {
     const propertyName = fields[0]?.oneofPropertyName ?? toPropertyName(oneofName);
-    const current = value[propertyName] as { case?: string; value?: unknown } | undefined;
+    const current = messageValue[propertyName] as { case?: string; value?: unknown } | undefined;
     if (current === undefined || current.case === undefined) continue;
     const field = fields.find((candidate) => candidate.propertyName === current.case);
     if (field !== undefined) setOwn(cloned, propertyName, { case: current.case, value: cloneFieldValue(schema, field, current.value) });
   }
-  const sourceExtensions = getExtensionSet(value);
+  const sourceExtensions = getExtensionSet(messageValue);
   if (sourceExtensions !== undefined) {
     const targetExtensions = getExtensionSet(cloned)!;
     for (const [extension, extensionValue] of sourceExtensions) {
       targetExtensions.set(extension, cloneExtensionValue(schema, extension, extensionValue));
     }
   }
-  const unknown = readUnknownFields(value as MessageValue);
+  const unknown = readUnknownFields(messageValue);
   if (unknown.length > 0) setUnknownFields(cloned, unknown.map((bytes) => bytes.slice()));
   return cloned as T;
 }
@@ -1165,7 +1167,10 @@ function isDefault(schema: SchemaDescriptor, field: FieldDescriptor, value: unkn
   if (value instanceof Uint8Array && defaultValue instanceof Uint8Array) {
     return value.length === defaultValue.length && value.every((byte, index) => byte === defaultValue[index]);
   }
-  if (typeof value === "number" && typeof defaultValue === "number") return value === 0 || Object.is(value, -0);
+  if (typeof value === "number" && typeof defaultValue === "number") {
+    if (field.type === "float" || field.type === "double") return Object.is(value, defaultValue);
+    return value === defaultValue;
+  }
   if (typeof value === "bigint") return value === defaultValue;
   return value === defaultValue;
 }
@@ -1256,7 +1261,7 @@ function BigIntOrNumber(value: string): bigint | number | undefined {
 export function assertInitialized(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: Record<string, unknown>,
+  value: object,
 ): void {
   const descriptor = resolveMessageDescriptor(schema, message);
   const messageValue = requireMessage(value, descriptor.fullName);

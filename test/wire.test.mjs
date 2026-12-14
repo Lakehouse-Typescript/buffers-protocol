@@ -527,6 +527,27 @@ test("round-trips every scalar representation and grows the writer buffer", () =
   }
 });
 
+test("preserves negative zero in implicit float and double fields", () => {
+  const descriptors = schema(`
+    syntax = "proto3";
+    message Values {
+      float approximate = 1;
+      double precise = 2;
+    }
+  `);
+  const value = createMessage(descriptors, "Values", { approximate: -0, precise: -0 });
+  const bytes = encodeMessage(descriptors, "Values", value);
+  assert.deepEqual(bytes, Uint8Array.of(
+    0x0d, 0x00, 0x00, 0x00, 0x80,
+    0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+  ));
+
+  const decoded = decodeMessage(descriptors, "Values", bytes);
+  assert.ok(Object.is(decoded.approximate, -0));
+  assert.ok(Object.is(decoded.precise, -0));
+  assert.deepEqual(encodeMessage(descriptors, "Values", decoded), bytes);
+});
+
 test("clones nested messages, maps, repeated values, oneofs, and unknown bytes", () => {
   const descriptors = schema(`
     syntax = "proto3";

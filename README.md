@@ -85,6 +85,21 @@ Extension reads follow the same model: `ExtensionSet.get()` and `.has()` expose
 stored presence, while `getExtensionValue(schema, message, extension)` returns
 the stored value or its protobuf default without changing presence.
 
+When you edit a decoded message and forward it to a newer service, use
+`cloneMessage()` to retain unknown wire fields along with extensions and
+oneof state:
+
+```ts
+import { cloneMessage, encodeMessage } from 'buffers-protocol/runtime';
+
+const updated = cloneMessage(schema, 'orders.Order', decodedOrder);
+updated.status = 'shipped';
+const bytes = encodeMessage(schema, 'orders.Order', updated);
+```
+
+`cloneMessage()` also copies nested messages, maps, and repeated fields, so the
+updated message can be changed independently of the decoded value.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

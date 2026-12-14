@@ -53,12 +53,12 @@ const specialMessageNames = new Set([
 export function toJson(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: Record<string, unknown>,
+  value: object,
   options: JsonOptions = {},
 ): JsonValue {
   const descriptor = resolveMessageDescriptor(schema, message);
   assertInitialized(schema, descriptor, value);
-  return messageToJson(schema, descriptor, value, options, 0, options.recursionLimit ?? 100);
+  return messageToJson(schema, descriptor, value as Record<string, unknown>, options, 0, options.recursionLimit ?? 100);
 }
 
 export function fromJson(
@@ -76,7 +76,7 @@ export function fromJson(
 export function stringifyMessage(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
-  value: Record<string, unknown>,
+  value: object,
   options: JsonOptions & { readonly space?: string | number } = {},
 ): string {
   return JSON.stringify(toJson(schema, message, value, options), null, options.space);
@@ -739,7 +739,9 @@ function setJsonObjectEntries(target: Record<string, unknown>, entries: readonly
 
 function resetJsonField(output: MessageValue, defaults: MessageValue, field: FieldDescriptor): void {
   if (field.oneof !== undefined) {
-    delete output[field.oneofPropertyName ?? toPropertyName(field.oneof)];
+    const property = field.oneofPropertyName ?? toPropertyName(field.oneof);
+    const activeCase = output[property] as { case?: string } | undefined;
+    if (activeCase?.case === field.propertyName) delete output[property];
   } else if (field.presence === "implicit") {
     setOwn(output, field.propertyName, defaults[field.propertyName]);
   } else {
