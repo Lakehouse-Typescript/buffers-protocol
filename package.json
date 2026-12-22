@@ -1,6 +1,6 @@
 {
   "name": "buffers-protocol",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A typed Protocol Buffers compiler and runtime for TypeScript and JavaScript.",
   "repository": {
     "type": "git",
@@ -33,6 +33,10 @@
     "third_party/protobuf/LICENSE"
   ],
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
@@ -59,13 +63,17 @@
     "buffers-protocol": "dist/cli.js"
   },
   "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
+    "test:conformance": "bash scripts/run-conformance.sh",
     "coverage": "npm run build && node --experimental-test-coverage --test test/*.test.mjs",
     "prepack": "npm run build"
   },
   "devDependencies": {
+    "@babel/parser": ">=7.29.21",
     "@types/node": "^26.6.11",
     "typescript": "^5.9.3"
   }

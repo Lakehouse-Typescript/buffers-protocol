@@ -10,9 +10,10 @@ import type {
   ProtoAggregate,
   ProtoConstant,
 } from "../schema.js";
+import { renderBinaryDecode, renderBinaryEncode } from "./binary.js";
 
 const typescriptReservedIdentifiers = new Set([
-  "abstract", "accessor", "any", "assert", "asserts", "async", "await", "bigint", "boolean", "break", "case", "catch", "class", "const", "constructor", "continue", "debugger", "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from", "function", "get", "global", "if", "implements", "import", "in", "infer", "instanceof", "interface", "is", "keyof", "let", "module", "namespace", "never", "new", "null", "number", "object", "of", "out", "package", "private", "protected", "public", "readonly", "require", "return", "satisfies", "set", "static", "string", "super", "switch", "symbol", "this", "throw", "true", "try", "type", "typeof", "undefined", "unique", "unknown", "using", "var", "void", "while", "with", "yield",
+  "abstract", "accessor", "any", "assert", "asserts", "async", "await", "bigint", "boolean", "break", "case", "catch", "class", "const", "constructor", "continue", "debugger", "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from", "function", "get", "global", "globalThis", "if", "implements", "import", "in", "infer", "instanceof", "interface", "is", "keyof", "let", "module", "namespace", "never", "new", "null", "number", "object", "of", "out", "package", "private", "protected", "public", "readonly", "require", "return", "satisfies", "set", "static", "string", "super", "switch", "symbol", "this", "throw", "true", "try", "type", "typeof", "undefined", "unique", "unknown", "using", "var", "void", "while", "with", "yield",
 ]);
 
 function compareText(left: string, right: string): number {
@@ -26,6 +27,7 @@ export interface CodegenOptions {
   readonly outputSuffix?: string;
   readonly includeWellKnown?: boolean;
   readonly includeSourceOptions?: boolean;
+  readonly fastBinary?: boolean;
 }
 
 export interface GeneratedTypeScriptFile {
@@ -72,6 +74,7 @@ export function generateTypeScript(
         options.schemaModule ?? "buffers-protocol",
         context,
         includeSourceOptions,
+        options.fastBinary ?? true,
       ),
     });
   }
@@ -120,6 +123,7 @@ function generateFile(
   schemaModule: string,
   context: GenerationContext,
   includeSourceOptions: boolean,
+  fastBinary: boolean,
 ): string {
   const { wellKnownMessages, wellKnownEnums, wellKnownTypeNames } = context;
   const names = allocateFileNames(file, context);
@@ -176,10 +180,15 @@ function generateFile(
   for (const enumeration of file.enums.values()) {
     lines.push(renderEnum(enumeration, names.localTypes.get(enumeration.fullName)!, true));
   }
+  const localMessages = new Map([...file.messages.keys()].map((fullName) => [fullName, names.localTypes.get(fullName)!]));
   for (const message of file.messages.values()) {
     const name = names.localTypes.get(message.fullName)!;
     lines.push(renderMessage(message, name, typeReferences, names.oneofs, true));
-    lines.push(renderMessageApi(message, name, typeReferences));
+    lines.push(renderMessageApi(message, name, typeReferences, schema.enums,
+      fastBinary ? names.descriptors.file : undefined, localMessages));
+  }
+  if ([...names.localTypes.values()].includes("$globalThis")) {
+    lines.push("export { $globalThis as globalThis };");
   }
   for (const service of file.services.values()) {
     const name = names.services.get(service.fullName)!;
@@ -188,8 +197,8 @@ function generateFile(
     for (const method of service.methods) {
       const input = renderFieldType({ message: method.inputType }, typeReferences);
       const output = renderFieldType({ message: method.outputType }, typeReferences);
-      const request = method.clientStreaming ? `AsyncIterable<${input}>` : input;
-      const response = method.serverStreaming ? `AsyncIterable<${output}>` : `Promise<${output}>`;
+      const request = method.clientStreaming ? `globalThis.AsyncIterable<${input}>` : input;
+      const response = method.serverStreaming ? `globalThis.AsyncIterable<${output}>` : `globalThis.Promise<${output}>`;
       lines.push(...renderDocumentation(method.span, "  "));
       lines.push(`  ${JSON.stringify(lowerCamel(method.name))}(request: ${request}): ${response};`);
     }
@@ -202,12 +211,19 @@ function renderMessageApi(
   message: MessageDescriptor,
   typeName: string,
   typeReferences: ReadonlyMap<string, string>,
+  enums: ReadonlyMap<string, EnumDescriptor>,
+  fileDescriptorName?: string,
+  localMessages: ReadonlyMap<string, string> = new Map(),
 ): string {
   const fullName = message.fullName;
   const requiredFields = message.fields.filter((field) => field.presence === "required");
   const requiredKeys = requiredFields.map((field) => JSON.stringify(field.propertyName)).join(" | ");
-  const initialType = `Partial<${typeName}>${requiredKeys.length === 0 ? "" : ` & Pick<${typeName}, ${requiredKeys}>`}`;
+  const initialType = `globalThis.Partial<${typeName}>${requiredKeys.length === 0 ? "" : ` & globalThis.Pick<${typeName}, ${requiredKeys}>`}`;
   const returnType = `${typeName} & { $extensions: $$protobuf_runtime.ExtensionSet<${JSON.stringify(fullName)}> }`;
+  const binaryDecode = fileDescriptorName === undefined ? undefined : renderBinaryDecode(message, returnType, fileDescriptorName, enums, localMessages);
+  const compactBinaryDecode = fileDescriptorName !== undefined && message.syntax === "proto3"
+    ? renderBinaryDecode(message, typeName, fileDescriptorName, enums, localMessages, true) : undefined;
+  const binaryEncode = fileDescriptorName === undefined ? undefined : renderBinaryEncode(message, fileDescriptorName, enums, localMessages);
   const checkInitialization = requiredFields.length === 0 ? [] : [`    $$protobuf_runtime.assertInitialized($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, value as unknown as { [key: string]: unknown });`];
   const accessors = message.fields.filter((field) => field.presence !== "implicit");
   const accessorSuffixes = presenceAccessorSuffixes(accessors);
@@ -237,11 +253,28 @@ function renderMessageApi(
     ...checkInitialization,
     `    return value as unknown as ${returnType};`,
     "  },",
-    `  encode(value: ${typeName}): Uint8Array {`,
-    `    return $$protobuf_runtime.encodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, value);`,
+    `  encode(value: ${typeName}): globalThis.Uint8Array {`,
+    ...(binaryEncode === undefined
+      ? [`    return $$protobuf_runtime.encodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, value);`]
+      : [`    return $$encode_${typeName}(value, 0);`]),
     "  },",
-    `  decode(bytes: Uint8Array): ${typeName} {`,
-    `    return $$protobuf_runtime.decodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, bytes) as unknown as ${typeName} & { $extensions: $$protobuf_runtime.ExtensionSet<${JSON.stringify(fullName)}> };`,
+    `  decode(bytes: globalThis.Uint8Array, options?: $$protobuf_runtime.DecodeOptions): ${typeName} {`,
+    ...(binaryDecode === undefined
+      ? [`    return $$protobuf_runtime.decodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, bytes, options) as unknown as ${returnType};`]
+      : [
+        `    if (options !== undefined && (options.preserveUnknownFields !== undefined || options.checkRequired !== undefined || options.recursionLimit !== undefined || options.maxBytes !== undefined))`,
+        `      return $$protobuf_runtime.decodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, bytes, options) as unknown as ${returnType};`,
+        `    if (options?.omitEmptyExtensions ${message.syntax === "proto3" ? "!== false" : "!== undefined"}) {`,
+        ...(compactBinaryDecode === undefined
+          ? [`      return $$protobuf_runtime.decodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, bytes, options) as unknown as ${returnType};`]
+          : [
+            `      const decoded = bytes.length <= $$protobuf_runtime.DEFAULT_MAX_MESSAGE_BYTES`,
+            `        ? $$readCompact_${typeName}(new $$protobuf_runtime.BinaryReader(bytes), 0) : undefined;`,
+            `      return decoded ?? $$protobuf_runtime.decodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, bytes, options) as unknown as ${returnType};`,
+          ]),
+        `    }`,
+        `    return $$decode_${typeName}(bytes, 0) ?? $$protobuf_runtime.decodeMessage($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, bytes, options) as unknown as ${returnType};`,
+      ]),
     "  },",
     `  toJson(value: ${typeName}, options?: $$protobuf_runtime.JsonOptions): $$protobuf_runtime.JsonValue {`,
     ...checkInitialization,
@@ -254,6 +287,35 @@ function renderMessageApi(
     "  },",
     ...accessorLines,
     "} as const;",
+    ...(fileDescriptorName === undefined ? [] : [
+      ...(binaryEncode === undefined ? [] : [
+        `function $$encode_${typeName}(value: ${typeName}, depth: number): globalThis.Uint8Array {`,
+        `    const writer = $$protobuf_runtime.BinaryWriter.acquire();`,
+        `    $$write_${typeName}(writer, value, depth);`,
+        `    return writer.finish();`,
+        "}",
+      ]),
+      `function $$write_${typeName}(writer: $$protobuf_runtime.BinaryWriter, value: ${typeName}, depth: number, _checked = false): void {`,
+      `    if (depth > 100) throw new $$protobuf_runtime.WireFormatError("Message recursion exceeds 100.");`,
+      ...(binaryEncode ?? [`    writer.writeBytes($$protobuf_runtime.encodeMessageAtDepth($$protobuf_runtime.defaultRegistry, ${JSON.stringify(fullName)}, value, depth));`]),
+      "}",
+      `function $$decode_${typeName}(bytes: globalThis.Uint8Array, depth: number): ${typeName} | undefined {`,
+      ...(binaryDecode === undefined ? [`    return undefined;`] : [
+        `    if (bytes.length > $$protobuf_runtime.DEFAULT_MAX_MESSAGE_BYTES) return undefined;`,
+        `    return $$read_${typeName}(new $$protobuf_runtime.BinaryReader(bytes), depth);`,
+      ]),
+      "}",
+      `function $$read_${typeName}(reader: $$protobuf_runtime.BinaryReader, depth: number): ${typeName} | undefined {`,
+      `    if (depth > 100) return undefined;`,
+      ...(binaryDecode ?? [`    return undefined;`]),
+      "}",
+      ...(message.syntax === "proto3" ? [
+        `function $$readCompact_${typeName}(reader: $$protobuf_runtime.BinaryReader, depth: number): ${typeName} | undefined {`,
+        `    if (depth > 100) return undefined;`,
+        ...(compactBinaryDecode ?? [`    return undefined;`]),
+        "}",
+      ] : []),
+    ]),
   ].join("\n");
 }
 
@@ -388,7 +450,7 @@ function renderFieldType(
       case "float": case "double": return "number";
       case "bool": return "boolean";
       case "string": return "string";
-      case "bytes": return "Uint8Array";
+      case "bytes": return "globalThis.Uint8Array";
     }
   }
   const fullName = "message" in type ? type.message : type.enum;
@@ -1058,29 +1120,67 @@ function projectRuntimeEnum(enumeration: EnumDescriptor, index: SourceRetentionI
   };
 }
 
-function sourceLiteral(value: unknown, depth = 0): string {
-  const indent = "  ".repeat(depth);
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value instanceof Uint8Array) return `new Uint8Array([${Array.from(value).join(", ")}])`;
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (typeof value === "bigint") return `${value}n`;
-  if (typeof value === "number") {
-    if (Number.isNaN(value)) return "Number.NaN";
-    if (value === Infinity) return "Number.POSITIVE_INFINITY";
-    if (value === -Infinity) return "Number.NEGATIVE_INFINITY";
-    return Object.is(value, -0) ? "-0" : String(value);
-  }
-  if (value instanceof Map) return `new Map(${sourceLiteral([...value.entries()], depth)})`;
-  if (Array.isArray(value)) {
-    if (value.length === 0) return "[]";
-    return `[\n${value.map((item) => `${indent}  ${sourceLiteral(item, depth + 1)}`).join(",\n")}\n${indent}]`;
-  }
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>);
-    if (entries.length === 0) return "{}";
-    return `{\n${entries.map(([key, item]) => `${indent}  ${JSON.stringify(key)}: ${sourceLiteral(item, depth + 1)}`).join(",\n")}\n${indent}}`;
-  }
-  throw new Error(`Cannot emit a TypeScript literal for ${typeof value}.`);
+function sourceLiteral(value: unknown): string {
+  const references = new WeakMap<object, number>();
+  const count = (item: unknown): void => {
+    if (item === null || typeof item !== "object") return;
+    const previous = references.get(item) ?? 0;
+    references.set(item, previous + 1);
+    if (previous > 0 || item instanceof Uint8Array) return;
+    if (item instanceof Map) {
+      for (const [key, entry] of item) { count(key); count(entry); }
+    } else if (Array.isArray(item)) {
+      for (const entry of item) count(entry);
+    } else {
+      for (const entry of Object.values(item)) count(entry);
+    }
+  };
+  count(value);
+
+  const names = new WeakMap<object, string>();
+  const building = new WeakSet<object>();
+  const declarations: string[] = [];
+  let nextName = 0;
+  const render = (item: unknown, depth: number, expand = false, compact = false): string => {
+    if (item !== null && typeof item === "object" && (references.get(item) ?? 0) > 1 && !expand) {
+      if (building.has(item)) throw new Error("Cannot emit a cyclic TypeScript descriptor.");
+      const existing = names.get(item);
+      if (existing !== undefined) return existing;
+      const name = `$descriptor${nextName++}`;
+      names.set(item, name);
+      building.add(item);
+      const literal = render(item, 0, true, true);
+      building.delete(item);
+      declarations.push(`  const ${name} = ${literal};`);
+      return name;
+    }
+    const indent = "  ".repeat(depth);
+    if (item === null) return "null";
+    if (item === undefined) return "undefined";
+    if (typeof item === "string") return JSON.stringify(item);
+    if (item instanceof Uint8Array) return `new globalThis.Uint8Array([${Array.from(item).join(", ")}])`;
+    if (typeof item === "boolean") return item ? "true" : "false";
+    if (typeof item === "bigint") return `${item}n`;
+    if (typeof item === "number") {
+      if (Number.isNaN(item)) return "globalThis.Number.NaN";
+      if (item === Infinity) return "globalThis.Number.POSITIVE_INFINITY";
+      if (item === -Infinity) return "globalThis.Number.NEGATIVE_INFINITY";
+      return Object.is(item, -0) ? "-0" : String(item);
+    }
+    if (item instanceof Map) return `new globalThis.Map<unknown, unknown>(${render([...item.entries()], depth, false, compact)})`;
+    if (Array.isArray(item)) {
+      if (item.length === 0) return "[]";
+      if (compact) return `[${item.map((entry) => render(entry, depth, false, true)).join(", ")}]`;
+      return `[\n${item.map((entry) => `${indent}  ${render(entry, depth + 1)}`).join(",\n")}\n${indent}]`;
+    }
+    if (typeof item === "object") {
+      const entries = Object.entries(item as Record<string, unknown>);
+      if (entries.length === 0) return "{}";
+      if (compact) return `{ ${entries.map(([key, entry]) => `${JSON.stringify(key)}: ${render(entry, depth, false, true)}`).join(", ")} }`;
+      return `{\n${entries.map(([key, entry]) => `${indent}  ${JSON.stringify(key)}: ${render(entry, depth + 1)}`).join(",\n")}\n${indent}}`;
+    }
+    throw new Error(`Cannot emit a TypeScript literal for ${typeof item}.`);
+  };
+  const literal = render(value, 0);
+  return declarations.length === 0 ? literal : `(() => {\n${declarations.join("\n")}\n  return ${literal};\n})()`;
 }

@@ -6,10 +6,14 @@ import type {
   ScalarType,
   SchemaDescriptor,
 } from "../schema.js";
-import { resolveExtensionDescriptor, resolveMessageDescriptor } from "./registry.js";
+import { normalizeTypeName, resolveExtensionDescriptor, resolveMessageDescriptor, SchemaRegistry } from "./registry.js";
 import { ExtensionSet } from "./extensions.js";
+import { WireFormatError } from '../error-definitions.js';
+
 
 export const unknownFieldsSymbol: unique symbol = Symbol.for("buffers-protocol.unknown-fields") as never;
+export const DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+export const MAX_MESSAGE_RECURSION = 512;
 
 export interface MessageWithUnknownFields {
   [unknownFieldsSymbol]?: readonly Uint8Array[];
@@ -27,19 +31,34 @@ export interface EncodeOptions {
   readonly recursionLimit?: number;
 }
 
+const checkedEncodeTree = Symbol();
+type WriteOptions = EncodeOptions & { readonly [checkedEncodeTree]?: true };
+
 export interface DecodeOptions {
   readonly preserveUnknownFields?: boolean;
   readonly checkRequired?: boolean;
   readonly recursionLimit?: number;
   readonly maxBytes?: number;
+  /** Omit empty extension storage on Proto3 messages without extension ranges. Defaults to true. */
+  readonly omitEmptyExtensions?: boolean;
 }
 
-export class WireFormatError extends Error {
-  readonly name = "WireFormatError";
-}
+export { WireFormatError } from '../error-definitions.js';
+
+const utf8Encoder = new TextEncoder();
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const lenientUtf8Decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const shortAscii = /^[\x00-\x7f]*$/;
 
 class Writer {
+  private static readonly available: Writer[] = [];
+
+  static acquire(): Writer {
+    return this.available.pop() ?? new Writer();
+  }
+
   private buffer = new Uint8Array(128);
+  private view = new DataView(this.buffer.buffer);
   private length = 0;
 
   get size(): number {
@@ -47,7 +66,13 @@ class Writer {
   }
 
   finish(): Uint8Array {
-    return this.buffer.slice(0, this.length);
+    const result = this.buffer.slice(0, this.length);
+    if (this.buffer.length <= 4096 && Writer.available.length < 8) {
+      this.buffer.fill(0, 0, this.length);
+      this.length = 0;
+      Writer.available.push(this);
+    }
+    return result;
   }
 
   writeByte(value: number): void {
@@ -61,52 +86,117 @@ class Writer {
     this.length += value.length;
   }
 
-  writeVarint(value: bigint): void {
-    let remaining = BigInt.asUintN(64, value);
-    while (remaining > 0x7fn) {
-      this.writeByte(Number(remaining & 0x7fn) | 0x80);
-      remaining >>= 7n;
+  beginDelimited(): number {
+    this.ensure(1);
+    const start = this.length;
+    this.length++;
+    return start;
+  }
+
+  endDelimited(start: number): void {
+    const length = this.length - start - 1;
+    if (!Number.isSafeInteger(start) || start < 0 || length < 0 || length > 0xffff_ffff) {
+      throw new WireFormatError("Invalid length-delimited writer position.");
     }
-    this.writeByte(Number(remaining));
+    let width = 1;
+    for (let remaining = length; remaining >= 0x80; remaining >>>= 7) width++;
+    if (width > 1) {
+      this.ensure(width - 1);
+      this.buffer.copyWithin(start + width, start + 1, this.length);
+      this.length += width - 1;
+    }
+    let remaining = length, offset = start;
+    while (remaining >= 0x80) {
+      this.buffer[offset++] = (remaining & 0x7f) | 0x80;
+      remaining >>>= 7;
+    }
+    this.buffer[offset] = remaining;
+  }
+
+  writeString(value: string, verify: boolean): void {
+    if (value.length <= 64 && shortAscii.test(value)) {
+      this.writeUint32(value.length);
+      this.ensure(value.length);
+      for (let index = 0; index < value.length; index++) {
+        this.buffer[this.length++] = value.charCodeAt(index);
+      }
+      return;
+    }
+    const bytes = encodeUtf8(value, verify);
+    this.writeVarint(BigInt(bytes.length));
+    this.writeBytes(bytes);
+  }
+
+  writeVarint(value: bigint): void {
+    if (value >= 0n && value <= 0xffff_ffffn) {
+      this.writeUint32(Number(value));
+      return;
+    }
+    const unsigned = BigInt.asUintN(64, value);
+    let low = Number(unsigned & 0xffff_ffffn) >>> 0;
+    let high = Number(unsigned >> 32n) >>> 0;
+    this.ensure(10);
+    while (high !== 0) {
+      this.buffer[this.length++] = (low & 0x7f) | 0x80;
+      low = ((low >>> 7) | (high << 25)) >>> 0;
+      high >>>= 7;
+    }
+    while (low >= 0x80) {
+      this.buffer[this.length++] = (low & 0x7f) | 0x80;
+      low >>>= 7;
+    }
+    this.buffer[this.length++] = low;
+  }
+
+  writeUint32(value: number): void {
+    this.ensure(5);
+    let remaining = value >>> 0;
+    while (remaining >= 0x80) {
+      this.buffer[this.length++] = (remaining & 0x7f) | 0x80;
+      remaining >>>= 7;
+    }
+    this.buffer[this.length++] = remaining;
   }
 
   writeTag(fieldNumber: number, wireType: number): void {
-    this.writeVarint((BigInt(fieldNumber) << 3n) | BigInt(wireType));
+    const tag = fieldNumber * 8 + wireType;
+    if (Number.isInteger(tag) && tag >= 0 && tag <= 0xffff_ffff) this.writeUint32(tag);
+    else this.writeVarint((BigInt(fieldNumber) << 3n) | BigInt(wireType));
   }
 
   writeFixed32(value: number): void {
     this.ensure(4);
-    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 4).setUint32(0, value >>> 0, true);
+    this.view.setUint32(this.length, value >>> 0, true);
     this.length += 4;
   }
 
   writeSFixed32(value: number): void {
     this.ensure(4);
-    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 4).setInt32(0, value, true);
+    this.view.setInt32(this.length, value, true);
     this.length += 4;
   }
 
   writeFloat32(value: number): void {
     this.ensure(4);
-    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 4).setFloat32(0, value, true);
+    this.view.setFloat32(this.length, value, true);
     this.length += 4;
   }
 
   writeFixed64(value: bigint): void {
     this.ensure(8);
-    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 8).setBigUint64(0, BigInt.asUintN(64, value), true);
+    this.view.setBigUint64(this.length, BigInt.asUintN(64, value), true);
     this.length += 8;
   }
 
   writeSFixed64(value: bigint): void {
     this.ensure(8);
-    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 8).setBigInt64(0, value, true);
+    this.view.setBigInt64(this.length, value, true);
     this.length += 8;
   }
 
   writeFloat64(value: number): void {
     this.ensure(8);
-    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 8).setFloat64(0, value, true);
+    this.view.setFloat64(this.length, value, true);
     this.length += 8;
   }
 
@@ -118,15 +208,22 @@ class Writer {
     const next = new Uint8Array(capacity);
     next.set(this.buffer.subarray(0, this.length));
     this.buffer = next;
+    this.view = new DataView(next.buffer);
   }
 }
 
 class Reader {
   private offset = 0;
-  private readonly view: DataView;
+  private limit: number;
+  private view: DataView | undefined;
 
   constructor(private readonly bytes: Uint8Array) {
-    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.limit = bytes.length;
+    if (bytes.buffer.byteLength === 0) this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+
+  private dataView(): DataView {
+    return this.view ??= new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
   }
 
   get position(): number {
@@ -134,21 +231,46 @@ class Reader {
   }
 
   get remaining(): number {
-    return this.bytes.length - this.offset;
+    return this.limit - this.offset;
   }
 
   get done(): boolean {
-    return this.offset === this.bytes.length;
+    return this.offset === this.limit;
   }
 
   readByte(): number {
-    if (this.offset >= this.bytes.length) throw new WireFormatError("Truncated Protocol Buffers input.");
+    if (this.offset >= this.limit) throw new WireFormatError("Truncated Protocol Buffers input.");
     return this.bytes[this.offset++]!;
   }
 
   readVarint(): bigint {
-    let result = 0n;
-    for (let index = 0; index < 9; index++) {
+    const first = this.offset < this.limit ? this.bytes[this.offset] : undefined;
+    if (first !== undefined && first < 0x80) {
+      this.offset++;
+      return BigInt(first);
+    }
+    if (first !== undefined) {
+      const second = this.offset + 1 < this.limit ? this.bytes[this.offset + 1] : undefined;
+      if (second !== undefined && second < 0x80) {
+        this.offset += 2;
+        return BigInt((first & 0x7f) | (second << 7));
+      }
+      const third = this.offset + 2 < this.limit ? this.bytes[this.offset + 2] : undefined;
+      if (second !== undefined && third !== undefined && third < 0x80) {
+        this.offset += 3;
+        return BigInt((first & 0x7f) | ((second & 0x7f) << 7) | (third << 14));
+      }
+    }
+    let low = this.readByte() & 0x7f;
+    let multiplier = 0x80;
+    for (let index = 1; index < 7; index++) {
+      const byte = this.readByte();
+      low += (byte & 0x7f) * multiplier;
+      if ((byte & 0x80) === 0) return BigInt(low);
+      multiplier *= 0x80;
+    }
+    let result = BigInt(low);
+    for (let index = 7; index < 9; index++) {
       const byte = this.readByte();
       result |= BigInt(byte & 0x7f) << BigInt(index * 7);
       if ((byte & 0x80) === 0) return result;
@@ -158,18 +280,133 @@ class Reader {
     return result | (BigInt(finalByte) << 63n);
   }
 
-  readTag(): { fieldNumber: number; wireType: number } | undefined {
+  readBoolean(): boolean {
+    const first = this.offset < this.limit ? this.bytes[this.offset] : undefined;
+    if (first !== undefined && first < 0x80) {
+      this.offset++;
+      return first !== 0;
+    }
+    return this.readVarint() !== 0n;
+  }
+
+  readSint32(): number {
+    const value = this.readUint32();
+    return (value >>> 1) ^ -(value & 1);
+  }
+
+  readSint64(): bigint {
+    const first = this.offset < this.limit ? this.bytes[this.offset] : undefined;
+    if (first !== undefined && first < 0x80) {
+      this.offset++;
+      return BigInt((first >>> 1) ^ -(first & 1));
+    }
+    if (first !== undefined) {
+      const second = this.offset + 1 < this.limit ? this.bytes[this.offset + 1] : undefined;
+      if (second !== undefined && second < 0x80) {
+        this.offset += 2;
+        const value = (first & 0x7f) | (second << 7);
+        return BigInt((value >>> 1) ^ -(value & 1));
+      }
+      const third = this.offset + 2 < this.limit ? this.bytes[this.offset + 2] : undefined;
+      if (second !== undefined && third !== undefined && third < 0x80) {
+        this.offset += 3;
+        const value = (first & 0x7f) | ((second & 0x7f) << 7) | (third << 14);
+        return BigInt((value >>> 1) ^ -(value & 1));
+      }
+    }
+    const value = this.readVarint();
+    return (value >> 1n) ^ -(value & 1n);
+  }
+
+  readString(verify: boolean): string {
+    const length = this.readLength();
+    if (length <= 64) {
+      const end = this.offset + length;
+      let value = "";
+      for (let index = this.offset; index < end; index++) {
+        const byte = this.bytes[index]!;
+        if (byte > 0x7f) return decodeUtf8(this.readBytes(length), verify);
+        value += String.fromCharCode(byte);
+      }
+      this.offset = end;
+      return value;
+    }
+    return decodeUtf8(this.readBytes(length), verify);
+  }
+
+  readUint32(): number {
+    const first = this.offset < this.limit ? this.bytes[this.offset] : undefined;
+    if (first !== undefined && first < 0x80) {
+      this.offset++;
+      return first;
+    }
+    if (first !== undefined) {
+      const second = this.offset + 1 < this.limit ? this.bytes[this.offset + 1] : undefined;
+      if (second !== undefined && second < 0x80) {
+        this.offset += 2;
+        return (first & 0x7f) | (second << 7);
+      }
+      const third = this.offset + 2 < this.limit ? this.bytes[this.offset + 2] : undefined;
+      if (second !== undefined && third !== undefined && third < 0x80) {
+        this.offset += 3;
+        return (first & 0x7f) | ((second & 0x7f) << 7) | (third << 14);
+      }
+    }
+    const position = this.offset;
+    const limit = this.limit;
+    const bytes = this.bytes;
+    if (position + 3 < limit) {
+      const fourth = bytes[position + 3]!;
+      const low = (bytes[position]! & 0x7f) | ((bytes[position + 1]! & 0x7f) << 7) |
+        ((bytes[position + 2]! & 0x7f) << 14) | ((fourth & 0x7f) << 21);
+      if (fourth < 0x80) {
+        this.offset = position + 4;
+        return low;
+      }
+      if (position + 4 < limit) {
+        const fifth = bytes[position + 4]!;
+        const value = (low | (fifth << 28)) >>> 0;
+        if (fifth < 0x80) {
+          this.offset = position + 5;
+          return value;
+        }
+        // Negative int32 values may be sign-extended to ten bytes.
+        if (position + 9 < limit &&
+          (bytes[position + 5]! & bytes[position + 6]! & bytes[position + 7]! & bytes[position + 8]! & 0x80) !== 0 &&
+          bytes[position + 9]! <= 1) {
+          this.offset = position + 10;
+          return value;
+        }
+      }
+    }
+    return Number(BigInt.asUintN(32, this.readVarint()));
+  }
+
+  readTag(): number | undefined {
     if (this.done) return undefined;
+    const first = this.bytes[this.offset]!;
+    if (first >= 8 && first < 0x80 && (first & 7) <= 5) {
+      this.offset++;
+      return first;
+    }
+    const start = this.offset;
     const raw = this.readVarint();
+    if (this.offset - start > 5) throw new WireFormatError("Field tag exceeds 32 bits.");
     if (raw === 0n) throw new WireFormatError("A field tag cannot be zero.");
     const fieldNumber = Number(raw >> 3n);
     const wireType = Number(raw & 7n);
     if (fieldNumber < 1 || fieldNumber > 536_870_911) throw new WireFormatError(`Invalid field number ${fieldNumber}.`);
     if (wireType > 5) throw new WireFormatError(`Invalid wire type ${wireType}.`);
-    return { fieldNumber, wireType };
+    return Number(raw);
   }
 
   readLength(): number {
+    const first = this.offset < this.limit ? this.bytes[this.offset] : undefined;
+    if (first !== undefined && first < 0x80) {
+      this.offset++;
+      if (first > this.remaining) throw new WireFormatError("Length-delimited field extends past the end of the input.");
+      return first;
+    }
     const length = this.readVarint();
     if (length > BigInt(Number.MAX_SAFE_INTEGER)) throw new WireFormatError("Length-delimited field is too large.");
     const value = Number(length);
@@ -188,52 +425,68 @@ class Reader {
     return new Reader(this.readBytes(this.readLength()));
   }
 
+  enterDelimited(): number {
+    const length = this.readLength();
+    const previous = this.limit;
+    this.limit = this.offset + length;
+    return previous;
+  }
+
+  leaveDelimited(previous: number): void {
+    if (!Number.isSafeInteger(previous) || this.offset !== this.limit || previous < this.limit || previous > this.bytes.length) {
+      throw new WireFormatError("Invalid length-delimited reader position.");
+    }
+    this.limit = previous;
+  }
+
   copyRange(start: number, end = this.offset): Uint8Array {
-    return this.bytes.slice(start, end);
+    return new Uint8Array(this.bytes.subarray(start, end));
   }
 
   readFixed32(): number {
     if (this.remaining < 4) throw new WireFormatError("Truncated fixed32 value.");
-    const value = this.view.getUint32(this.offset, true);
+    const value = this.dataView().getUint32(this.offset, true);
     this.offset += 4;
     return value;
   }
 
   readSFixed32(): number {
     if (this.remaining < 4) throw new WireFormatError("Truncated sfixed32 value.");
-    const value = this.view.getInt32(this.offset, true);
+    const value = this.dataView().getInt32(this.offset, true);
     this.offset += 4;
     return value;
   }
 
   readFloat32(): number {
     if (this.remaining < 4) throw new WireFormatError("Truncated float value.");
-    const value = this.view.getFloat32(this.offset, true);
+    const value = this.dataView().getFloat32(this.offset, true);
     this.offset += 4;
     return value;
   }
 
   readFixed64(): bigint {
     if (this.remaining < 8) throw new WireFormatError("Truncated fixed64 value.");
-    const value = this.view.getBigUint64(this.offset, true);
+    const value = this.dataView().getBigUint64(this.offset, true);
     this.offset += 8;
     return value;
   }
 
   readSFixed64(): bigint {
     if (this.remaining < 8) throw new WireFormatError("Truncated sfixed64 value.");
-    const value = this.view.getBigInt64(this.offset, true);
+    const value = this.dataView().getBigInt64(this.offset, true);
     this.offset += 8;
     return value;
   }
 
   readFloat64(): number {
     if (this.remaining < 8) throw new WireFormatError("Truncated double value.");
-    const value = this.view.getFloat64(this.offset, true);
+    const value = this.dataView().getFloat64(this.offset, true);
     this.offset += 8;
     return value;
   }
 }
+
+export { Reader as BinaryReader, Writer as BinaryWriter };
 
 export function encodeMessage(
   schema: SchemaDescriptor,
@@ -241,12 +494,29 @@ export function encodeMessage(
   value: object,
   options: EncodeOptions = {},
 ): Uint8Array {
+  return encodeMessageAtDepth(schema, message, value, 0, options);
+}
+
+/** Preserve the recursion depth when generated encoders delegate a nested message. */
+export function encodeMessageAtDepth(
+  schema: SchemaDescriptor,
+  message: MessageDescriptor | string,
+  value: object,
+  depth: number,
+  options: EncodeOptions = {},
+): Uint8Array {
+  if (!Number.isSafeInteger(depth) || depth < 0) throw new WireFormatError("Message depth must be a non-negative integer.");
   const descriptor = resolveMessageDescriptor(schema, message);
   const messageValue = requireMessage(value, descriptor.fullName);
-  const recursionLimit = options.recursionLimit ?? 100;
-  if (options.checkRequired ?? true) assertInitialized(schema, descriptor, messageValue);
-  const writer = new Writer();
-  encodeMessageInto(writer, schema, descriptor, messageValue, options, 0, recursionLimit);
+  const recursionLimit = checkedRecursionLimit(options.recursionLimit);
+  const checkRequired = options.checkRequired ?? true;
+  if (checkRequired) assertInitializedAtDepth(schema, descriptor, messageValue, depth, recursionLimit);
+  // The full message tree has already been checked.
+  const writeOptions: WriteOptions = checkRequired
+    ? { checkRequired: false, deterministic: options.deterministic ?? false, [checkedEncodeTree]: true }
+    : options;
+  const writer = Writer.acquire();
+  encodeMessageInto(writer, schema, descriptor, messageValue, writeOptions, depth, recursionLimit);
   for (const unknown of readUnknownFields(messageValue)) writer.writeBytes(unknown);
   return writer.finish();
 }
@@ -258,16 +528,90 @@ export function decodeMessage<T extends object = Record<string, unknown>>(
   options: DecodeOptions = {},
 ): T {
   const descriptor = resolveMessageDescriptor(schema, message);
-  const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
   if (bytes.length > maxBytes) throw new WireFormatError(`Input exceeds the configured ${maxBytes}-byte limit.`);
-  const recursionLimit = options.recursionLimit ?? 100;
-  const reader = new Reader(bytes);
-  const decoded = decodeMessageBody(schema, descriptor, reader, options, 0, recursionLimit);
+  const recursionLimit = checkedRecursionLimit(options.recursionLimit);
+  let reader = new Reader(bytes);
+  const scalarFields = 0 > recursionLimit ? undefined : getScalarDecodeFields(descriptor);
+  const plan = scalarFields === undefined && recursionLimit >= 0 ? getPlannedDecodeFields(descriptor) : undefined;
+  let decoded = scalarFields === undefined
+    ? plan !== undefined
+      ? decodePlannedMessage(schema, descriptor, plan, reader, options, 0, recursionLimit)
+      : decodeMessageBody(schema, descriptor, reader, options, 0, recursionLimit)
+    : decodeScalarMessage(schema, descriptor, scalarFields, reader, options, recursionLimit);
+  const needsRequiredCheck = scalarFields === undefined || decoded === undefined;
+  if (decoded === undefined) {
+    reader = new Reader(bytes);
+    decoded = decodeMessageBody(schema, descriptor, reader, options, 0, recursionLimit);
+  }
   if (!reader.done) throw new WireFormatError("Message ended before all input bytes were consumed.");
-  if ((options.checkRequired ?? true) && !isInitialized(schema, descriptor, decoded)) {
+  if (needsRequiredCheck && (options.checkRequired ?? true) && !canSkipDecodedRequiredCheck(schema, descriptor)
+    && !isInitializedAtDepth(schema, descriptor, decoded, 0, recursionLimit)) {
     throw new WireFormatError(`Message ${descriptor.fullName} is missing a required field.`);
   }
   return decoded as T;
+}
+
+interface DecodedRequiredCheckPlan {
+  readonly canSkip: boolean;
+  readonly dependencies: readonly (readonly [string, MessageDescriptor | undefined])[];
+}
+
+const decodedRequiredCheckPlans = new WeakMap<SchemaDescriptor, WeakMap<MessageDescriptor, DecodedRequiredCheckPlan>>();
+const MAX_REQUIRED_CHECK_DEPENDENCIES = 64;
+
+function canSkipDecodedRequiredCheck(schema: SchemaDescriptor, descriptor: MessageDescriptor): boolean {
+  // Registered extensions may contain required fields.
+  if (descriptor.syntax !== "proto3"
+    || (schema instanceof SchemaRegistry ? schema.hasExtensions : schema.extensions.size !== 0)) return false;
+  let plans = decodedRequiredCheckPlans.get(schema);
+  if (plans === undefined) {
+    plans = new WeakMap();
+    decodedRequiredCheckPlans.set(schema, plans);
+  }
+  const cached = plans.get(descriptor);
+  // A negative plan always uses the regular check, even if the schema later changes.
+  if (cached !== undefined && (!cached.canSkip
+    || cached.dependencies.every(([name, child]) => schema.messages.get(name) === child))) {
+    return cached.canSkip;
+  }
+
+  const dependencies = new Map<string, MessageDescriptor | undefined>();
+  const visited = new Set<MessageDescriptor>();
+  const pending = [descriptor];
+  let canSkip = true;
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    if (current.syntax !== "proto3" || current.extensionRanges.length !== 0 || isMessageSetDescriptor(current)) {
+      canSkip = false;
+      break;
+    }
+    for (const field of current.fields) {
+      if (field.presence === "required") {
+        canSkip = false;
+        break;
+      }
+      if (!isMessageType(field.type)) continue;
+      // An omitted map value can create a message without passing through the depth check.
+      if (field.mapKeyType !== undefined || (field.label !== "repeated" && field.presence !== "explicit")) {
+        canSkip = false;
+        break;
+      }
+      const child = schema.messages.get(field.type.message);
+      dependencies.set(field.type.message, child);
+      // Large schema graphs can cost more to validate than the decoded message.
+      if (child === undefined || dependencies.size > MAX_REQUIRED_CHECK_DEPENDENCIES) {
+        canSkip = false;
+        break;
+      }
+      pending.push(child);
+    }
+    if (!canSkip) break;
+  }
+  plans.set(descriptor, { canSkip, dependencies: [...dependencies] });
+  return canSkip;
 }
 
 export function createMessage(
@@ -277,14 +621,7 @@ export function createMessage(
 ): MessageValue {
   const descriptor = resolveMessageDescriptor(schema, message);
   const initialValue = requireMessage(initial, descriptor.fullName);
-  const result = Object.create(null) as MessageValue;
-  setOwn(result, "$extensions", new ExtensionSet(descriptor.fullName));
-  for (const field of descriptor.fields) {
-    if (field.oneof !== undefined) continue;
-    if (field.mapKeyType !== undefined) setOwn(result, field.propertyName, Object.create(null) as Record<string, unknown>);
-    else if (field.label === "repeated") setOwn(result, field.propertyName, []);
-    else if (field.presence === "implicit") setOwn(result, field.propertyName, defaultValue(schema, field));
-  }
+  const result = newMessage(schema, descriptor);
   const initialExtensions = initialValue.$extensions;
   if (initialExtensions !== undefined) {
     const sourceExtensions = getExtensionSet({ $extensions: initialExtensions });
@@ -300,6 +637,90 @@ export function createMessage(
   const unknown = readUnknownFields(initialValue);
   if (unknown.length > 0) setUnknownFields(result, unknown);
   return result;
+}
+
+type FieldInitializer =
+  | { readonly kind: "value"; readonly name: string; readonly value: unknown }
+  | { readonly kind: "array" | "map" | "bytes"; readonly name: string }
+  | { readonly kind: "default"; readonly name: string; readonly field: FieldDescriptor };
+
+interface OneofGroup {
+  readonly name: string;
+  // Reuse the selected field's array when the oneof is the only check.
+  readonly variants: Map<string, readonly FieldDescriptor[]>;
+}
+
+const noChecks: readonly FieldDescriptor[] = [];
+
+interface MessageFields {
+  readonly initializers: readonly FieldInitializer[];
+  readonly checked: readonly FieldDescriptor[];
+  readonly required: readonly FieldDescriptor[];
+  readonly groupedChecks?: readonly (FieldDescriptor | OneofGroup)[];
+}
+
+const messageFields = new WeakMap<MessageDescriptor, MessageFields>();
+
+function getMessageFields(descriptor: MessageDescriptor): MessageFields {
+  const cached = messageFields.get(descriptor);
+  if (cached !== undefined) return cached;
+  const initializers: FieldInitializer[] = [];
+  const checked: FieldDescriptor[] = [];
+  const required: FieldDescriptor[] = [];
+  const grouped: (FieldDescriptor | OneofGroup)[] = [];
+  for (const field of descriptor.fields) {
+    if (field.presence === "required") required.push(field);
+    if (field.presence === "required" || isMessageType(field.type)) checked.push(field);
+    if (field.oneof !== undefined && field.presence !== "required" && field.label !== "repeated"
+      && field.mapKeyType === undefined && isMessageType(field.type)) {
+      groupOneofField(grouped, field);
+    } else if (field.presence === "required" || isMessageType(field.type)) {
+      grouped.push(field);
+    }
+    if (field.oneof !== undefined) continue;
+    const name = field.propertyName;
+    if (field.mapKeyType !== undefined) initializers.push({ kind: "map", name });
+    else if (field.label === "repeated") initializers.push({ kind: "array", name });
+    else if (field.presence === "implicit") {
+      if (field.defaultValue !== undefined || typeof field.type !== "string") {
+        initializers.push({ kind: "default", name, field });
+      } else if (field.type === "bytes") initializers.push({ kind: "bytes", name });
+      else initializers.push({ kind: "value", name, value: defaultScalarValue(field.type) });
+    }
+  }
+  const fields: MessageFields = grouped.length === checked.length
+    ? { initializers, checked, required } : { initializers, checked: noChecks, required, groupedChecks: grouped };
+  messageFields.set(descriptor, fields);
+  return fields;
+}
+
+function groupOneofField(fields: (FieldDescriptor | OneofGroup)[], field: FieldDescriptor): void {
+  const name = field.oneofPropertyName ?? toPropertyName(field.oneof!);
+  const previous = fields[fields.length - 1];
+  const group = previous !== undefined && "variants" in previous && previous.name === name
+    ? previous : { name, variants: new Map<string, readonly FieldDescriptor[]>() };
+  if (group !== previous) fields.push(group);
+  group.variants.set(field.propertyName, [field]);
+}
+
+function newMessage(schema: SchemaDescriptor, descriptor: MessageDescriptor, omitEmptyExtensions = false): MessageValue {
+  const result = Object.create(null) as MessageValue;
+  if (!omitEmptyExtensions) result.$extensions = new ExtensionSet(descriptor.fullName);
+  for (const initial of getMessageFields(descriptor).initializers) {
+    switch (initial.kind) {
+      case "value": result[initial.name] = initial.value; break;
+      case "array": result[initial.name] = []; break;
+      case "map": result[initial.name] = Object.create(null) as Record<string, unknown>; break;
+      case "bytes": result[initial.name] = new Uint8Array(); break;
+      case "default": result[initial.name] = defaultValue(schema, initial.field); break;
+    }
+  }
+  return result;
+}
+
+function canOmitEmptyExtensions(descriptor: MessageDescriptor, options: DecodeOptions): boolean {
+  return options.omitEmptyExtensions !== false && descriptor.syntax === "proto3"
+    && descriptor.extensionRanges.length === 0 && !isMessageSetDescriptor(descriptor);
 }
 
 export function getFieldValue(
@@ -377,10 +798,24 @@ export function isInitialized(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
   value: object,
+  recursionLimit = 100,
 ): boolean {
   const descriptor = resolveMessageDescriptor(schema, message);
+  return isInitializedAtDepth(schema, descriptor, value, 0, checkedRecursionLimit(recursionLimit));
+}
+
+function isInitializedAtDepth(
+  schema: SchemaDescriptor,
+  descriptor: MessageDescriptor,
+  value: object,
+  depth: number,
+  recursionLimit: number,
+): boolean {
+  if (depth > recursionLimit) throw new WireFormatError(`Message recursion exceeds ${recursionLimit}.`);
   const messageValue = requireMessage(value, descriptor.fullName);
-  for (const field of descriptor.fields) {
+  const fields = getMessageFields(descriptor);
+  const checks = fields.groupedChecks === undefined ? fields.checked : selectedFields(fields.groupedChecks, messageValue);
+  for (const field of checks) {
     const current = fieldValue(messageValue, field);
     if (field.presence === "required" && (current === undefined || current === null)) return false;
     if (current === undefined || current === null) continue;
@@ -389,7 +824,7 @@ export function isInitialized(
         const child = schema.messages.get(field.type.message);
         if (child === undefined) throw new WireFormatError(`Message ${field.type.message} is not registered.`);
         for (const childValue of Object.values(current as Record<string, unknown>)) {
-          if (!isInitialized(schema, child, requireMessage(childValue, child.fullName))) return false;
+          if (!isInitializedAtDepth(schema, child, requireMessage(childValue, child.fullName), depth + 1, recursionLimit)) return false;
         }
       }
     } else if (field.label === "repeated") {
@@ -397,36 +832,63 @@ export function isInitialized(
         const child = schema.messages.get(field.type.message);
         if (child === undefined) throw new WireFormatError(`Message ${field.type.message} is not registered.`);
         for (const childValue of current as unknown[]) {
-          if (!isInitialized(schema, child, requireMessage(childValue, child.fullName))) return false;
+          if (!isInitializedAtDepth(schema, child, requireMessage(childValue, child.fullName), depth + 1, recursionLimit)) return false;
         }
       }
     } else if (typeof field.type !== "string" && "message" in field.type) {
       const child = schema.messages.get(field.type.message);
       if (child === undefined) throw new WireFormatError(`Message ${field.type.message} is not registered.`);
-      if (!isInitialized(schema, child, requireMessage(current, child.fullName))) return false;
+      if (!isInitializedAtDepth(schema, child, requireMessage(current, child.fullName), depth + 1, recursionLimit)) return false;
     }
   }
   const extensionSet = getExtensionSet(messageValue);
-  if (extensionSet !== undefined) {
+  if (extensionSet !== undefined && !(extensionSet instanceof ExtensionSet && extensionSet.size === 0)) {
     for (const [extension, current] of extensionSet) {
       if (extension.extendee !== descriptor.fullName) throw new WireFormatError(`Extension ${extension.fullName} does not extend ${descriptor.fullName}.`);
-      if (!isInitializedExtensionValue(schema, extension.field, current)) return false;
+      if (!isInitializedExtensionValue(schema, extension.field, current, depth, recursionLimit)) return false;
     }
   }
   return true;
 }
 
-function isInitializedExtensionValue(schema: SchemaDescriptor, field: FieldDescriptor, value: unknown): boolean {
+function selectedFields(groups: readonly (FieldDescriptor | OneofGroup)[], value: MessageValue): readonly FieldDescriptor[] {
+  const only = groups.length === 1 ? groups[0] : undefined;
+  if (only !== undefined && "variants" in only) {
+    const oneof = value[only.name] as { case?: string } | undefined;
+    return (oneof?.case === undefined ? undefined : only.variants.get(oneof.case)) ?? noChecks;
+  }
+  const selected: FieldDescriptor[] = [];
+  for (const check of groups) {
+    if (!("variants" in check)) {
+      selected.push(check);
+      continue;
+    }
+    const oneof = value[check.name] as { case?: string } | undefined;
+    const field = oneof?.case === undefined ? undefined : check.variants.get(oneof.case)?.[0];
+    if (field !== undefined) selected.push(field);
+  }
+  return selected;
+}
+
+function isInitializedExtensionValue(
+  schema: SchemaDescriptor,
+  field: FieldDescriptor,
+  value: unknown,
+  depth: number,
+  recursionLimit: number,
+): boolean {
   if (value === undefined || value === null) return true;
   if (!isMessageType(field.type)) return true;
   const child = schema.messages.get(field.type.message);
   if (child === undefined) throw new WireFormatError(`Message ${field.type.message} is not registered.`);
   if (field.label === "repeated") {
     if (!Array.isArray(value)) throw new WireFormatError(`Extension field ${field.name} must be an array.`);
-    for (const childValue of value) if (!isInitialized(schema, child, requireMessage(childValue, child.fullName))) return false;
+    for (const childValue of value) {
+      if (!isInitializedAtDepth(schema, child, requireMessage(childValue, child.fullName), depth + 1, recursionLimit)) return false;
+    }
     return true;
   }
-  return isInitialized(schema, child, requireMessage(value, child.fullName));
+  return isInitializedAtDepth(schema, child, requireMessage(value, child.fullName), depth + 1, recursionLimit);
 }
 
 export function cloneMessage<T extends object>(
@@ -468,8 +930,161 @@ export function cloneMessage<T extends object>(
     }
   }
   const unknown = readUnknownFields(messageValue);
-  if (unknown.length > 0) setUnknownFields(cloned, unknown.map((bytes) => bytes.slice()));
+  if (unknown.length > 0) setUnknownFields(cloned, unknown.map((bytes) => new Uint8Array(bytes)));
   return cloned as T;
+}
+
+interface ScalarEncodeField {
+  readonly field: FieldDescriptor;
+  readonly tag: number;
+}
+
+const scalarEncodeTypes = new Set<ScalarType>([
+  "int32", "uint32", "int64", "uint64", "sint32", "sint64", "bool", "string", "bytes",
+]);
+const scalarEncodeDescriptors = new WeakMap<MessageDescriptor, readonly ScalarEncodeField[] | null>();
+
+function getScalarEncodeFields(descriptor: MessageDescriptor): readonly ScalarEncodeField[] | undefined {
+  const cached = scalarEncodeDescriptors.get(descriptor);
+  if (cached !== undefined) return cached ?? undefined;
+  const fields: ScalarEncodeField[] = [];
+  if (descriptor.syntax !== "proto3" || descriptor.extensionRanges.length !== 0) {
+    scalarEncodeDescriptors.set(descriptor, null);
+    return undefined;
+  }
+  for (const field of descriptor.fields) {
+    if (typeof field.type !== "string" || field.presence !== "implicit" || field.label === "repeated"
+      || field.oneof !== undefined || field.mapKeyType !== undefined || field.defaultValue !== undefined
+      || !Number.isInteger(field.number) || field.number < 1 || field.number > 0x1fff_ffff
+      || !scalarEncodeTypes.has(field.type)) {
+      scalarEncodeDescriptors.set(descriptor, null);
+      return undefined;
+    }
+    fields.push({ field, tag: field.number * 8 + scalarWireType(field.type) });
+  }
+  scalarEncodeDescriptors.set(descriptor, fields);
+  return fields;
+}
+
+function encodeScalarMessageInto(writer: Writer, fields: readonly ScalarEncodeField[], value: MessageValue): void {
+  for (const { field, tag } of fields) {
+    const current = value[field.propertyName];
+    if (current === undefined || current === null) continue;
+    switch (field.type) {
+      case "int32": {
+        if (current === 0) break;
+        writer.writeUint32(tag);
+        writeInt32(writer, requireInt32(current, field.name));
+        break;
+      }
+      case "uint32": {
+        if (current === 0) break;
+        writer.writeUint32(tag);
+        writer.writeUint32(requireUnsigned32(current, field.name));
+        break;
+      }
+      case "int64": {
+        if (current === 0n) break;
+        writer.writeUint32(tag);
+        writer.writeVarint(requireInt64(current, field.name));
+        break;
+      }
+      case "uint64": {
+        if (current === 0n) break;
+        writer.writeUint32(tag);
+        writer.writeVarint(requireUint64(current, field.name));
+        break;
+      }
+      case "sint32": {
+        if (current === 0) break;
+        writer.writeUint32(tag);
+        const n = requireInt32(current, field.name);
+        writer.writeUint32(((n << 1) ^ (n >> 31)) >>> 0);
+        break;
+      }
+      case "sint64": {
+        if (current === 0n) break;
+        writer.writeUint32(tag);
+        const n = requireInt64(current, field.name);
+        writer.writeVarint((n << 1n) ^ (n >> 63n));
+        break;
+      }
+      case "bool": {
+        if (current === false) break;
+        writer.writeUint32(tag);
+        if (typeof current !== "boolean") throw new WireFormatError(`Field ${field.name} must be a boolean.`);
+        writer.writeByte(1);
+        break;
+      }
+      case "string": {
+        if (current === "") break;
+        writer.writeUint32(tag);
+        if (typeof current !== "string") throw new WireFormatError(`Field ${field.name} must be a string.`);
+        writer.writeString(current, field.utf8Validation !== "none");
+        break;
+      }
+      case "bytes": {
+        if (current instanceof Uint8Array && current.length === 0) break;
+        writer.writeUint32(tag);
+        if (!(current instanceof Uint8Array)) throw new WireFormatError(`Field ${field.name} must be a Uint8Array.`);
+        writer.writeVarint(BigInt(current.length));
+        writer.writeBytes(current);
+        break;
+      }
+    }
+  }
+}
+
+interface EncodeFieldGroups {
+  readonly groups: readonly (FieldDescriptor | OneofGroup)[];
+  readonly selection?: {
+    readonly name: string;
+    readonly variants: ReadonlyMap<string, readonly FieldDescriptor[]>;
+    readonly unselected: readonly FieldDescriptor[];
+  };
+}
+
+const encodeFieldGroups = new WeakMap<MessageDescriptor, EncodeFieldGroups | null>();
+
+function singleEncodeSelection(groups: readonly (FieldDescriptor | OneofGroup)[]): EncodeFieldGroups["selection"] {
+  const index = groups.findIndex((group) => "variants" in group);
+  if (index < 0 || groups.length < 2 || groups.slice(index + 1).some((group) => "variants" in group)) return undefined;
+  const group = groups[index] as OneofGroup;
+  const before = groups.slice(0, index) as FieldDescriptor[];
+  const after = groups.slice(index + 1) as FieldDescriptor[];
+  const unselected = [...before, ...after];
+  // Bound the number of field references retained for large messages.
+  if (group.variants.size * unselected.length > 512) return undefined;
+  const variants = new Map<string, readonly FieldDescriptor[]>();
+  for (const [name, [field]] of group.variants) {
+    if (field !== undefined) variants.set(name, [...before, field, ...after]);
+  }
+  return { name: group.name, variants, unselected };
+}
+
+function getEncodeFields(descriptor: MessageDescriptor, value: MessageValue): readonly FieldDescriptor[] {
+  if (descriptor.oneofs.size === 0) return descriptor.fields;
+  let plan = encodeFieldGroups.get(descriptor);
+  if (plan === undefined) {
+    const fields: (FieldDescriptor | OneofGroup)[] = [];
+    for (const field of descriptor.fields) {
+      if (field.oneof === undefined) fields.push(field);
+      else groupOneofField(fields, field);
+    }
+    if (fields.length < descriptor.fields.length) {
+      const selection = singleEncodeSelection(fields);
+      plan = selection === undefined ? { groups: fields } : { groups: fields, selection };
+    } else {
+      plan = null;
+    }
+    encodeFieldGroups.set(descriptor, plan);
+  }
+  if (plan === null) return descriptor.fields;
+  if (plan.selection !== undefined) {
+    const selected = value[plan.selection.name] as { case?: string } | undefined;
+    return (selected?.case === undefined ? undefined : plan.selection.variants.get(selected.case)) ?? plan.selection.unselected;
+  }
+  return selectedFields(plan.groups, value);
 }
 
 function encodeMessageInto(
@@ -482,7 +1097,26 @@ function encodeMessageInto(
   recursionLimit: number,
 ): void {
   if (depth > recursionLimit) throw new WireFormatError(`Message recursion exceeds ${recursionLimit}.`);
-  const fields = options.deterministic ? [...descriptor.fields].sort((a, b) => a.number - b.number) : descriptor.fields;
+  assertKnownFields(descriptor, value);
+  assertOneofSelections(descriptor, value);
+  if ((options as WriteOptions)[checkedEncodeTree]) {
+    // A getter may have changed a message since the tree was checked.
+    for (const field of getMessageFields(descriptor).required) {
+      const current = fieldValue(value, field);
+      if (current === undefined || current === null) {
+        throw new WireFormatError(`Message ${descriptor.fullName} is missing a required field.`);
+      }
+    }
+  }
+  const scalarFields = options.deterministic ? undefined : getScalarEncodeFields(descriptor);
+  if (scalarFields !== undefined) {
+    encodeScalarMessageInto(writer, scalarFields, value);
+    encodeExtensionsInto(writer, schema, descriptor, value, options, depth, recursionLimit);
+    return;
+  }
+  const fields = options.deterministic
+    ? [...descriptor.fields].sort((a, b) => a.number - b.number)
+    : getEncodeFields(descriptor, value);
   for (const field of fields) {
     const current = fieldValue(value, field);
     if (current === undefined || current === null) continue;
@@ -491,7 +1125,7 @@ function encodeMessageInto(
     } else if (field.label === "repeated") {
       if (!Array.isArray(current)) throw new WireFormatError(`Field ${descriptor.fullName}.${field.name} must be an array.`);
       if (field.packed && current.length > 0) {
-        const packed = new Writer();
+        const packed = Writer.acquire();
         for (const item of current) writeScalarValue(packed, schema, field, item, options, depth, recursionLimit, false);
         writer.writeTag(field.number, 2);
         writer.writeVarint(BigInt(packed.size));
@@ -506,8 +1140,20 @@ function encodeMessageInto(
       writeFieldValue(writer, schema, field, current, options, depth, recursionLimit);
     }
   }
+  encodeExtensionsInto(writer, schema, descriptor, value, options, depth, recursionLimit);
+}
+
+function encodeExtensionsInto(
+  writer: Writer,
+  schema: SchemaDescriptor,
+  descriptor: MessageDescriptor,
+  value: MessageValue,
+  options: EncodeOptions,
+  depth: number,
+  recursionLimit: number,
+): void {
   const extensionSet = getExtensionSet(value);
-  if (extensionSet !== undefined) {
+  if (extensionSet !== undefined && !(extensionSet instanceof ExtensionSet && extensionSet.size === 0)) {
     const extensions = [...extensionSet].sort((left, right) => options.deterministic
       ? left[0].field.number - right[0].field.number || compareText(left[0].fullName, right[0].fullName)
       : 0);
@@ -529,6 +1175,13 @@ function encodeMessageInto(
   }
 }
 
+/** Write extensions and unknown fields after generated field encoding. */
+export function writeBinaryMessageTail(writer: Writer, schema: SchemaDescriptor, descriptor: MessageDescriptor, value: object): void {
+  const message = value as MessageValue;
+  encodeExtensionsInto(writer, schema, descriptor, message, {}, 0, 100);
+  for (const unknown of readUnknownFields(message)) writer.writeBytes(unknown);
+}
+
 function encodePresentField(
   writer: Writer,
   schema: SchemaDescriptor,
@@ -542,7 +1195,7 @@ function encodePresentField(
   if (field.label === "repeated") {
     if (!Array.isArray(current)) throw new WireFormatError(`Field ${field.name} must be an array.`);
     if (field.packed && current.length > 0) {
-      const packed = new Writer();
+      const packed = Writer.acquire();
       for (const item of current) writeScalarValue(packed, schema, field, item, options, depth, recursionLimit, false);
       writer.writeTag(field.number, 2);
       writer.writeVarint(BigInt(packed.size));
@@ -571,8 +1224,8 @@ function encodeMessageSetExtension(
   }
   const child = resolveMessageDescriptor(schema, extension.field.type.message);
   const messageValue = requireMessage(value, child.fullName);
-  if (options.checkRequired ?? true) assertInitialized(schema, child, messageValue);
-  const payload = new Writer();
+  if (options.checkRequired ?? true) assertInitializedAtDepth(schema, child, messageValue, depth + 1, recursionLimit);
+  const payload = Writer.acquire();
   encodeMessageInto(payload, schema, child, messageValue, options, depth + 1, recursionLimit);
   for (const unknown of readUnknownFields(messageValue)) payload.writeBytes(unknown);
   const bytes = payload.finish();
@@ -585,6 +1238,237 @@ function encodeMessageSetExtension(
   writer.writeTag(1, 4);
 }
 
+type PlannedDecodeField =
+  | {
+    readonly kind: "scalar";
+    readonly name: string;
+    readonly type: ScalarType;
+    readonly wire: number;
+    readonly repeated: boolean;
+    readonly packable: boolean;
+    readonly utf8: FieldDescriptor["utf8Validation"];
+  }
+  | {
+    readonly kind: "message";
+    readonly name: string;
+    readonly child: string;
+    readonly repeated: boolean;
+  }
+  | {
+    readonly kind: "enum";
+    readonly name: string;
+    readonly descriptor: FieldDescriptor;
+    readonly enumName: string;
+    readonly repeated: boolean;
+  };
+
+interface PlannedDecodeFields {
+  readonly fields: readonly (PlannedDecodeField | undefined)[];
+}
+
+const plannedDecodeFields = new WeakMap<MessageDescriptor, PlannedDecodeFields | null>();
+
+function getPlannedDecodeFields(descriptor: MessageDescriptor): PlannedDecodeFields | undefined {
+  const cached = plannedDecodeFields.get(descriptor);
+  if (cached !== undefined) return cached ?? undefined;
+  if (descriptor.syntax !== "proto3" || descriptor.extensionRanges.length !== 0 || isMessageSetDescriptor(descriptor)) {
+    plannedDecodeFields.set(descriptor, null);
+    return undefined;
+  }
+  const fields: (PlannedDecodeField | undefined)[] = [];
+  for (const field of descriptor.fields) {
+    const message = isMessageType(field.type);
+    if (!Number.isInteger(field.number) || field.number < 1 || field.number > 64
+      || field.oneof !== undefined || field.mapKeyType !== undefined
+      || (field.label !== "repeated" && field.presence !== (message ? "explicit" : "implicit"))) {
+      plannedDecodeFields.set(descriptor, null);
+      return undefined;
+    }
+    const repeated = field.label === "repeated";
+    if (typeof field.type === "string") {
+      fields[field.number] = {
+        kind: "scalar", name: field.propertyName, type: field.type, wire: scalarWireType(field.type),
+        repeated, packable: field.type !== "string" && field.type !== "bytes", utf8: field.utf8Validation,
+      };
+    } else if (isMessageType(field.type) && field.messageEncoding === "length-delimited") {
+      fields[field.number] = {
+        kind: "message", name: field.propertyName, child: normalizeTypeName(field.type.message), repeated,
+      };
+    } else if ("enum" in field.type) {
+      fields[field.number] = {
+        kind: "enum", name: field.propertyName, descriptor: field, enumName: field.type.enum, repeated,
+      };
+    } else {
+      plannedDecodeFields.set(descriptor, null);
+      return undefined;
+    }
+  }
+  const plan = { fields };
+  plannedDecodeFields.set(descriptor, plan);
+  return plan;
+}
+
+function decodePlannedMessage(
+  schema: SchemaDescriptor,
+  descriptor: MessageDescriptor,
+  plan: PlannedDecodeFields,
+  reader: Reader,
+  options: DecodeOptions,
+  depth: number,
+  recursionLimit: number,
+  initial?: MessageValue,
+): MessageValue | undefined {
+  if (depth > recursionLimit) throw new WireFormatError(`Message recursion exceeds ${recursionLimit}.`);
+  const result = initial ?? newMessage(schema, descriptor, options.omitEmptyExtensions !== false);
+  let unknownFields = initial?.[unknownFieldsSymbol] as Uint8Array[] | undefined;
+  while (!reader.done) {
+    const start = reader.position;
+    const tag = reader.readTag()!;
+    const number = tag >>> 3;
+    const wire = tag & 7;
+    const field = plan.fields[number];
+    if (field === undefined) {
+      // Registered extensions and groups use the regular decoder.
+      if (wire === 4 || resolveExtensionDescriptor(schema, descriptor.fullName, number) !== undefined) return undefined;
+      skipField(reader, number, wire, depth, recursionLimit);
+      if (options.preserveUnknownFields !== false) (unknownFields ??= []).push(reader.copyRange(start));
+      continue;
+    }
+    if (field.kind === "message") {
+      if (wire !== 2) return undefined;
+      const child = schema.messages.get(field.child);
+      if (child === undefined) return undefined;
+      const childPlan = getPlannedDecodeFields(child);
+      const frame = reader.enterDelimited();
+      const previous = field.repeated ? undefined : result[field.name];
+      const childInitial = previous === undefined ? undefined : requireMessage(previous, child.fullName);
+      const value = childPlan === undefined
+        ? decodeMessageBody(schema, child, reader, options, depth + 1, recursionLimit, undefined, childInitial)
+        : decodePlannedMessage(schema, child, childPlan, reader, options, depth + 1, recursionLimit, childInitial);
+      if (value === undefined) return undefined;
+      reader.leaveDelimited(frame);
+      if (field.repeated) (result[field.name] as unknown[]).push(value);
+      else result[field.name] = value;
+    } else if (field.kind === "enum") {
+      if (field.repeated && wire === 2) {
+        const packed = reader.readSubReader();
+        if (packed.done) continue;
+        const enumeration = schema.enums.get(field.enumName);
+        if (enumeration?.open === true) {
+          const values = result[field.name] as unknown[];
+          while (!packed.done) values.push(packed.readUint32() | 0);
+        } else {
+          decodePackedField(schema, field.descriptor, packed, result, unknownFields ??= [], options);
+        }
+        continue;
+      }
+      if (wire !== 0) return undefined;
+      const value = reader.readUint32() | 0;
+      const enumeration = schema.enums.get(field.enumName);
+      if (enumeration === undefined) throw new WireFormatError(`Enum ${field.enumName} is not registered.`);
+      if (!enumeration.open && !enumeration.namesByNumber.has(value)) {
+        if (options.preserveUnknownFields !== false) (unknownFields ??= []).push(reader.copyRange(start));
+        continue;
+      }
+      if (field.repeated) (result[field.name] as unknown[]).push(value);
+      else result[field.name] = value;
+    } else {
+      if (field.repeated && field.packable && wire === 2) {
+        const packed = reader.readSubReader();
+        const values = result[field.name] as unknown[];
+        while (!packed.done) values.push(readScalarValue(packed, field.type, field.utf8));
+        continue;
+      }
+      if (wire !== field.wire) return undefined;
+      const value = readScalarValue(reader, field.type, field.utf8);
+      if (field.repeated) (result[field.name] as unknown[]).push(value);
+      else result[field.name] = value;
+    }
+  }
+  if (unknownFields !== undefined && unknownFields.length > 0 && options.preserveUnknownFields !== false
+    && initial?.[unknownFieldsSymbol] !== unknownFields) setUnknownFields(result, unknownFields);
+  return result;
+}
+
+interface ScalarDecodeField {
+  readonly field: FieldDescriptor;
+  readonly type: ScalarType;
+  readonly wire: number;
+  readonly repeated: boolean;
+  readonly packable: boolean;
+}
+
+type ScalarDecodeFields = readonly (ScalarDecodeField | undefined)[];
+
+const scalarDecodeFields = new WeakMap<MessageDescriptor, ScalarDecodeFields | null>();
+
+function getScalarDecodeFields(descriptor: MessageDescriptor): ScalarDecodeFields | undefined {
+  const cached = scalarDecodeFields.get(descriptor);
+  if (cached !== undefined) return cached ?? undefined;
+  if (descriptor.syntax !== "proto3" || descriptor.extensionRanges.length !== 0 || isMessageSetDescriptor(descriptor)) {
+    scalarDecodeFields.set(descriptor, null);
+    return undefined;
+  }
+  const fields: (ScalarDecodeField | undefined)[] = [];
+  for (const field of descriptor.fields) {
+    if (typeof field.type !== "string" || field.number > 64 || field.oneof !== undefined || field.mapKeyType !== undefined ||
+      (field.label !== "repeated" && field.presence !== "implicit")) {
+      scalarDecodeFields.set(descriptor, null);
+      return undefined;
+    }
+    fields[field.number] = {
+      field, type: field.type, wire: scalarWireType(field.type), repeated: field.label === "repeated",
+      packable: field.type !== "string" && field.type !== "bytes",
+    };
+  }
+  scalarDecodeFields.set(descriptor, fields);
+  return fields;
+}
+
+function decodeScalarMessage(
+  schema: SchemaDescriptor,
+  descriptor: MessageDescriptor,
+  fields: ScalarDecodeFields,
+  reader: Reader,
+  options: DecodeOptions,
+  recursionLimit: number,
+  depth = 0,
+): MessageValue | undefined {
+  if (depth > recursionLimit) throw new WireFormatError(`Message recursion exceeds ${recursionLimit}.`);
+  const result = newMessage(schema, descriptor, options.omitEmptyExtensions !== false);
+  const unknownFields: Uint8Array[] = [];
+  while (!reader.done) {
+    const start = reader.position;
+    const tag = reader.readTag()!;
+    const number = tag >>> 3;
+    const wire = tag & 7;
+    if (wire === 4) throw new WireFormatError(`Unexpected end-group tag for field ${number}.`);
+    const entry = fields[number];
+    if (entry === undefined) {
+      // A separately registered extension can require the full decoder.
+      if (resolveExtensionDescriptor(schema, descriptor.fullName, number) !== undefined) return undefined;
+      skipField(reader, number, wire, depth, recursionLimit);
+      if (options.preserveUnknownFields !== false) unknownFields.push(reader.copyRange(start));
+      continue;
+    }
+    const { field, type, repeated } = entry;
+    if (repeated && entry.packable && wire === 2) {
+      const packed = reader.readSubReader();
+      const values = result[field.propertyName] as unknown[];
+      while (!packed.done) values.push(readScalarValue(packed, type));
+      continue;
+    }
+    if (wire !== entry.wire) {
+      throw new WireFormatError(`Field ${descriptor.fullName}.${field.name} uses wire type ${wire}; expected ${entry.wire}.`);
+    }
+    const value = readScalarValue(reader, type, field.utf8Validation);
+    if (repeated) (result[field.propertyName] as unknown[]).push(value);
+    else result[field.propertyName] = value;
+  }
+  if (unknownFields.length > 0 && options.preserveUnknownFields !== false) setUnknownFields(result, unknownFields);
+  return result;
+}
+
 function decodeMessageBody(
   schema: SchemaDescriptor,
   descriptor: MessageDescriptor,
@@ -593,49 +1477,66 @@ function decodeMessageBody(
   depth: number,
   recursionLimit: number,
   endGroupField?: number,
+  initial?: MessageValue,
 ): MessageValue {
   if (depth > recursionLimit) throw new WireFormatError(`Message recursion exceeds ${recursionLimit}.`);
-  const result = createMessage(schema, descriptor);
-  const unknownFields: Uint8Array[] = [];
+  const omitEmptyExtensions = canOmitEmptyExtensions(descriptor, options);
+  const result = initial ?? newMessage(schema, descriptor, omitEmptyExtensions);
+  const unknownFields = (initial?.[unknownFieldsSymbol] as Uint8Array[] | undefined) ?? [];
   while (!reader.done) {
     const start = reader.position;
     const tag = reader.readTag()!;
-    if (tag.wireType === 4) {
-      if (endGroupField === tag.fieldNumber) {
-        if (unknownFields.length > 0 && options.preserveUnknownFields !== false) setUnknownFields(result, unknownFields);
+    const tagField = tag >>> 3;
+    const tagWire = tag & 7;
+    if (tagWire === 4) {
+      if (endGroupField === tagField) {
+        if (unknownFields.length > 0 && options.preserveUnknownFields !== false
+          && initial?.[unknownFieldsSymbol] !== unknownFields) setUnknownFields(result, unknownFields);
         return result;
       }
-      throw new WireFormatError(`Unexpected end-group tag for field ${tag.fieldNumber}.`);
+      throw new WireFormatError(`Unexpected end-group tag for field ${tagField}.`);
     }
-    if (tag.fieldNumber === 1 && tag.wireType === 3 && isMessageSetDescriptor(descriptor)) {
+    if (tagField === 1 && tagWire === 3 && isMessageSetDescriptor(descriptor)) {
       decodeMessageSetItem(schema, descriptor, reader, result, unknownFields, options, depth, recursionLimit, start);
       continue;
     }
-    const declaredField = descriptor.fieldsByNumber.get(tag.fieldNumber);
+    const declaredField = descriptor.fieldsByNumber.get(tagField);
     const extension = declaredField === undefined
-      ? resolveExtensionDescriptor(schema, descriptor.fullName, tag.fieldNumber)
+      ? resolveExtensionDescriptor(schema, descriptor.fullName, tagField)
       : undefined;
+    if (extension !== undefined && result.$extensions === undefined && omitEmptyExtensions) {
+      result.$extensions = new ExtensionSet(descriptor.fullName);
+    }
     const field = declaredField ?? extension?.field;
     if (field === undefined) {
-      skipField(reader, tag.fieldNumber, tag.wireType, depth, recursionLimit);
+      skipField(reader, tagField, tagWire, depth, recursionLimit);
       if (options.preserveUnknownFields !== false) unknownFields.push(reader.copyRange(start));
       continue;
     }
-    if (field.label === "repeated" && field.mapKeyType === undefined && isPackable(field.type) && tag.wireType === 2) {
+    if (field.label === "repeated" && field.mapKeyType === undefined && isPackable(field.type) && tagWire === 2) {
       decodePackedField(schema, field, reader.readSubReader(), result, unknownFields, options, extension);
       continue;
     }
     const expected = expectedWireType(field);
-    if (tag.wireType !== expected) {
-      throw new WireFormatError(`Field ${descriptor.fullName}.${field.name} uses wire type ${tag.wireType}; expected ${expected}.`);
+    if (tagWire !== expected) {
+      throw new WireFormatError(`Field ${descriptor.fullName}.${field.name} uses wire type ${tagWire}; expected ${expected}.`);
     }
     if (field.mapKeyType !== undefined) {
-      const [key, mapValue] = decodeMapEntry(schema, field, reader.readSubReader(), options, depth, recursionLimit);
+      const entry = decodeMapEntry(schema, field, reader.readSubReader(), options, depth, recursionLimit);
+      if (entry === undefined) {
+        if (options.preserveUnknownFields !== false) unknownFields.push(reader.copyRange(start));
+        continue;
+      }
+      const [key, mapValue] = entry;
       const map = result[field.propertyName] as Record<string, unknown>;
       setOwn(map, String(key), mapValue);
       continue;
     }
-    const decoded = readFieldValue(schema, field, reader, options, depth, recursionLimit);
+    // Decode into the existing message to preserve wire order and explicit defaults.
+    const previous = field.label !== "repeated" && isMessageType(field.type)
+      ? extension === undefined ? fieldValue(result, field) : getExtensionSet(result)?.get(extension)
+      : undefined;
+    const decoded = readFieldValue(schema, field, reader, options, depth, recursionLimit, previous);
     if (typeof field.type !== "string" && "enum" in field.type) {
       const enumeration = schema.enums.get(field.type.enum);
       if (enumeration === undefined) throw new WireFormatError(`Enum ${field.type.enum} is not registered.`);
@@ -648,13 +1549,14 @@ function decodeMessageBody(
       if (extension === undefined) (result[field.propertyName] as unknown[]).push(decoded);
       else getExtensionValues(result, extension).push(decoded);
     } else if (extension !== undefined) {
-      assignExtensionSingular(schema, result, extension, decoded);
+      assignExtensionSingular(result, extension, decoded);
     } else {
-      assignSingular(schema, result, field, decoded);
+      assignSingular(result, field, decoded);
     }
   }
   if (endGroupField !== undefined) throw new WireFormatError(`Group field ${endGroupField} was not terminated.`);
-  if (unknownFields.length > 0 && options.preserveUnknownFields !== false) setUnknownFields(result, unknownFields);
+  if (unknownFields.length > 0 && options.preserveUnknownFields !== false
+    && initial?.[unknownFieldsSymbol] !== unknownFields) setUnknownFields(result, unknownFields);
   return result;
 }
 
@@ -678,13 +1580,15 @@ function decodeMessageSetItem(
   let ended = false;
   while (!reader.done) {
     const tag = reader.readTag()!;
-    if (tag.wireType === 4) {
-      if (tag.fieldNumber !== 1) throw new WireFormatError(`Mismatched end-group tag ${tag.fieldNumber}; expected 1.`);
+    const tagField = tag >>> 3;
+    const tagWire = tag & 7;
+    if (tagWire === 4) {
+      if (tagField !== 1) throw new WireFormatError(`Mismatched end-group tag ${tagField}; expected 1.`);
       ended = true;
       break;
     }
     hasContents = true;
-    if (tag.fieldNumber === 2 && tag.wireType === 0) {
+    if (tagField === 2 && tagWire === 0) {
       typeId = Number(BigInt.asUintN(32, reader.readVarint()));
       extension = typeId === 0 ? undefined : resolveExtensionDescriptor(schema, descriptor.fullName, typeId);
       if (pendingPayload !== undefined && extension !== undefined) {
@@ -692,8 +1596,8 @@ function decodeMessageSetItem(
         pendingPayload = undefined;
         parsedKnownPayload = true;
       }
-    } else if (tag.fieldNumber === 3 && tag.wireType === 2) {
-      const payload = reader.readBytes(reader.readLength()).slice();
+    } else if (tagField === 3 && tagWire === 2) {
+      const payload = new Uint8Array(reader.readBytes(reader.readLength()));
       if (typeId !== 0 && extension !== undefined) {
         decodeMessageSetPayload(schema, result, extension, payload, options, depth, recursionLimit);
         parsedKnownPayload = true;
@@ -701,7 +1605,7 @@ function decodeMessageSetItem(
         pendingPayload = payload;
       }
     } else {
-      skipField(reader, tag.fieldNumber, tag.wireType, depth + 1, recursionLimit);
+      skipField(reader, tagField, tagWire, depth + 1, recursionLimit);
     }
   }
   if (!ended) throw new WireFormatError("MessageSet item was not terminated.");
@@ -724,9 +1628,11 @@ function decodeMessageSetPayload(
   }
   const child = resolveMessageDescriptor(schema, extension.field.type.message);
   const payload = new Reader(bytes);
-  const decoded = decodeMessageBody(schema, child, payload, options, depth + 1, recursionLimit);
+  const previous = getExtensionSet(target)?.get(extension);
+  const initial = previous === undefined ? undefined : requireMessage(previous, child.fullName);
+  const decoded = decodeMessageBody(schema, child, payload, options, depth + 1, recursionLimit, undefined, initial);
   if (!payload.done) throw new WireFormatError(`Message ${child.fullName} left unread bytes.`);
-  assignExtensionSingular(schema, target, extension, decoded);
+  assignExtensionSingular(target, extension, decoded);
 }
 
 function decodePackedField(
@@ -753,12 +1659,34 @@ function decodePackedField(
     if (enumeration.open || enumeration.namesByNumber.has(value as number)) {
       values.push(value);
     } else if (options.preserveUnknownFields !== false) {
-      const unknown = new Writer();
+      const unknown = Writer.acquire();
       unknown.writeTag(field.number, 0);
       unknown.writeBytes(reader.copyRange(start, reader.position));
       unknownFields.push(unknown.finish());
     }
   }
+}
+
+type MapEntryFields = Readonly<{
+  key: FieldDescriptor;
+  value: FieldDescriptor;
+  keyWire: number;
+  valueWire: number;
+}>;
+
+const mapEntryFields = new WeakMap<FieldDescriptor, MapEntryFields>();
+
+function getMapEntryFields(field: FieldDescriptor): MapEntryFields {
+  const cached = mapEntryFields.get(field);
+  if (cached !== undefined) return cached;
+  const { mapKeyType, oneof: _oneof, oneofPropertyName: _oneofPropertyName, ...base } = field;
+  const key: FieldDescriptor = { ...base, name: "key", propertyName: "key", jsonName: "key", number: 1,
+    type: mapKeyType!, label: "optional", presence: "implicit", packed: false };
+  const value: FieldDescriptor = { ...base, name: "value", propertyName: "value", jsonName: "value", number: 2,
+    label: "optional", presence: "implicit", packed: false };
+  const result = { key, value, keyWire: expectedWireType(key), valueWire: expectedWireType(value) };
+  mapEntryFields.set(field, result);
+  return result;
 }
 
 function decodeMapEntry(
@@ -768,62 +1696,56 @@ function decodeMapEntry(
   options: DecodeOptions,
   depth: number,
   recursionLimit: number,
-): [string | number | bigint | boolean, unknown] {
+): [string | number | bigint | boolean, unknown] | undefined {
+  const { key: keyDescriptor, value: valueDescriptor, keyWire, valueWire } = getMapEntryFields(field);
   const keyType = field.mapKeyType!;
-  const { mapKeyType: _mapKeyType, oneof: _oneof, oneofPropertyName: _oneofPropertyName, ...valueBase } = field;
-  const keyDescriptor: FieldDescriptor = { ...valueBase, name: "key", propertyName: "key", jsonName: "key", number: 1, type: keyType, label: "optional", presence: "implicit", packed: false };
-  const valueDescriptor: FieldDescriptor = { ...valueBase, name: "value", propertyName: "value", jsonName: "value", number: 2, label: "optional", presence: "implicit", packed: false };
+  const enumName = typeof field.type !== "string" && "enum" in field.type ? field.type.enum : undefined;
+  const enumeration = enumName === undefined ? undefined : schema.enums.get(enumName);
+  if (enumName !== undefined && enumeration === undefined) throw new WireFormatError(`Enum ${enumName} is not registered.`);
   let key = defaultScalarValue(keyType) as string | number | bigint | boolean;
-  let value: unknown = defaultFieldValue(schema, valueDescriptor);
+  let value: unknown = isMessageType(valueDescriptor.type) ? undefined : defaultFieldValue(schema, valueDescriptor);
+  let hasUnknownEnumValue = false;
   while (!reader.done) {
     const tag = reader.readTag()!;
-    if (tag.wireType === 4) throw new WireFormatError("Map entry contains an unexpected end-group tag.");
-    if (tag.fieldNumber === 1) {
-      if (tag.wireType !== expectedWireType(keyDescriptor)) throw new WireFormatError("Map key uses an invalid wire type.");
-      key = readFieldValue(schema, keyDescriptor, reader, options, depth, recursionLimit) as typeof key;
-    } else if (tag.fieldNumber === 2) {
-      if (tag.wireType !== expectedWireType(valueDescriptor)) throw new WireFormatError("Map value uses an invalid wire type.");
-      value = readFieldValue(schema, valueDescriptor, reader, options, depth, recursionLimit);
+    const tagField = tag >>> 3;
+    const tagWire = tag & 7;
+    if (tagWire === 4) throw new WireFormatError("Map entry contains an unexpected end-group tag.");
+    if (tagField === 1) {
+      if (tagWire !== keyWire) throw new WireFormatError("Map key uses an invalid wire type.");
+      key = readScalarValue(reader, keyType, keyDescriptor.utf8Validation) as typeof key;
+    } else if (tagField === 2) {
+      if (tagWire !== valueWire) throw new WireFormatError("Map value uses an invalid wire type.");
+      value = readFieldValue(schema, valueDescriptor, reader, options, depth, recursionLimit, value);
+      if (enumeration?.open === false && !enumeration.namesByNumber.has(value as number)) hasUnknownEnumValue = true;
     } else {
-      skipField(reader, tag.fieldNumber, tag.wireType, depth, recursionLimit);
+      skipField(reader, tagField, tagWire, depth, recursionLimit);
     }
   }
-  return [key, value];
+  if (hasUnknownEnumValue) return undefined;
+  if (value === undefined && isMessageType(valueDescriptor.type) && options.omitEmptyExtensions !== false) {
+    const descriptor = resolveMessageDescriptor(schema, valueDescriptor.type.message);
+    return [key, newMessage(schema, descriptor, canOmitEmptyExtensions(descriptor, options))];
+  }
+  return [key, value === undefined ? defaultFieldValue(schema, valueDescriptor) : value];
 }
 
-function assignSingular(schema: SchemaDescriptor, target: MessageValue, field: FieldDescriptor, value: unknown): void {
+function assignSingular(target: MessageValue, field: FieldDescriptor, value: unknown): void {
   if (field.oneof !== undefined) {
     const oneofProperty = field.oneofPropertyName ?? toPropertyName(field.oneof);
-    const current = target[oneofProperty] as { case?: string; value?: unknown } | undefined;
-    let assigned = value;
-    if (current?.case === field.propertyName && isMessageType(field.type)) {
-      assigned = mergeMessage(schema, field.type.message, current.value, value);
-    }
-    setOwn(target, oneofProperty, { case: field.propertyName, value: assigned });
+    setOwn(target, oneofProperty, { case: field.propertyName, value });
     return;
   }
-  const current = target[field.propertyName];
-  if (current !== undefined && isMessageType(field.type)) {
-    setOwn(target, field.propertyName, mergeMessage(schema, field.type.message, current, value));
-  } else {
-    setOwn(target, field.propertyName, value);
-  }
+  setOwn(target, field.propertyName, value);
 }
 
 function assignExtensionSingular(
-  schema: SchemaDescriptor,
   target: MessageValue,
   extension: ExtensionDescriptor,
   value: unknown,
 ): void {
   const extensions = getExtensionSet(target);
   if (extensions === undefined) throw new WireFormatError(`Message ${extension.extendee} has no extension storage.`);
-  const current = extensions.get(extension);
-  if (current !== undefined && isMessageType(extension.field.type)) {
-    extensions.set(extension, mergeMessage(schema, extension.field.type.message, current, value));
-  } else {
-    extensions.set(extension, value);
-  }
+  extensions.set(extension, value);
 }
 
 function getExtensionValues(target: MessageValue, extension: ExtensionDescriptor): unknown[] {
@@ -834,65 +1756,6 @@ function getExtensionValues(target: MessageValue, extension: ExtensionDescriptor
   const created: unknown[] = [];
   extensions.set(extension, created);
   return created;
-}
-
-function mergeMessage(
-  schema: SchemaDescriptor,
-  messageType: string,
-  first: unknown,
-  second: unknown,
-): MessageValue {
-  if (first === undefined || first === null) return second as MessageValue;
-  if (second === undefined || second === null) return first as MessageValue;
-  const descriptor = resolveMessageDescriptor(schema, messageType);
-  const left = requireMessage(first, messageType);
-  const right = requireMessage(second, messageType);
-  const merged = cloneMessage(schema, descriptor, left);
-  for (const field of descriptor.fields) {
-    if (field.oneof !== undefined) continue;
-    const leftValue = left[field.propertyName];
-    const rightValue = right[field.propertyName];
-    if (rightValue === undefined) continue;
-    if (field.presence === "implicit" && isDefault(schema, field, rightValue)) continue;
-    if (field.mapKeyType !== undefined && Object.keys(rightValue as Record<string, unknown>).length === 0) continue;
-    if (field.label === "repeated" && Array.isArray(rightValue) && rightValue.length === 0) continue;
-    if (field.label === "repeated" && field.mapKeyType === undefined) {
-      setOwn(merged, field.propertyName, [...(leftValue as unknown[] ?? []), ...(rightValue as unknown[])]);
-    } else if (field.mapKeyType !== undefined) {
-      const map = Object.create(null) as Record<string, unknown>;
-      for (const [key, value] of Object.entries(leftValue as Record<string, unknown> ?? {})) setOwn(map, key, value);
-      for (const [key, value] of Object.entries(rightValue as Record<string, unknown>)) setOwn(map, key, value);
-      setOwn(merged, field.propertyName, map);
-    } else if (isMessageType(field.type) && leftValue !== undefined) {
-      setOwn(merged, field.propertyName, mergeMessage(schema, field.type.message, leftValue, rightValue));
-    } else {
-      setOwn(merged, field.propertyName, rightValue);
-    }
-  }
-  for (const [oneofName, fields] of descriptor.oneofs) {
-    const property = fields[0]?.oneofPropertyName ?? toPropertyName(oneofName);
-    const rightValue = right[property];
-    if (rightValue !== undefined) setOwn(merged, property, rightValue);
-  }
-  const leftExtensions = getExtensionSet(merged)!;
-  const rightExtensions = getExtensionSet(right);
-  if (rightExtensions !== undefined) {
-    for (const [extension, rightValue] of rightExtensions) {
-      const leftValue = leftExtensions.get(extension);
-      if (extension.field.label === "repeated") {
-        const leftItems = leftValue as unknown[] | undefined;
-        const rightItems = rightValue as unknown[];
-        leftExtensions.set(extension, [...leftItems ?? [], ...rightItems]);
-      } else if (leftValue !== undefined && isMessageType(extension.field.type)) {
-        leftExtensions.set(extension, mergeMessage(schema, extension.field.type.message, leftValue, rightValue));
-      } else {
-        leftExtensions.set(extension, rightValue);
-      }
-    }
-  }
-  const unknown = [...readUnknownFields(left), ...readUnknownFields(right)];
-  if (unknown.length > 0) setUnknownFields(merged, unknown);
-  return merged;
 }
 
 function writeFieldValue(
@@ -908,18 +1771,15 @@ function writeFieldValue(
   writer.writeTag(field.number, wireType);
   if (isMessageType(field.type)) {
     const descriptor = resolveMessageDescriptor(schema, field.type.message);
-    const payload = new Writer();
     const messageValue = requireMessage(value, descriptor.fullName);
-    if (options.checkRequired ?? true) assertInitialized(schema, descriptor, messageValue);
-    encodeMessageInto(payload, schema, descriptor, messageValue, options, depth + 1, recursionLimit);
-    for (const unknown of readUnknownFields(messageValue)) payload.writeBytes(unknown);
-    const bytes = payload.finish();
+    if (options.checkRequired ?? true) assertInitializedAtDepth(schema, descriptor, messageValue, depth + 1, recursionLimit);
+    const frame = field.messageEncoding === "delimited" ? undefined : writer.beginDelimited();
+    encodeMessageInto(writer, schema, descriptor, messageValue, options, depth + 1, recursionLimit);
+    for (const unknown of readUnknownFields(messageValue)) writer.writeBytes(unknown);
     if (field.messageEncoding === "delimited") {
-      writer.writeBytes(bytes);
       writer.writeTag(field.number, 4);
     } else {
-      writer.writeVarint(BigInt(bytes.length));
-      writer.writeBytes(bytes);
+      writer.endDelimited(frame!);
     }
   } else if (typeof field.type !== "string" && "enum" in field.type) {
     writeInt32(writer, requireInt32(value, field.name));
@@ -951,22 +1811,22 @@ function writeScalarValue(
       writeInt32(writer, requireInt32(value, field.name));
       break;
     case "uint32":
-      writer.writeVarint(BigInt(requireUnsigned32(value, field.name)));
+      writer.writeUint32(requireUnsigned32(value, field.name));
       break;
     case "sint32": {
       const number = requireInt32(value, field.name);
-      writer.writeVarint(BigInt(((number << 1) ^ (number >> 31)) >>> 0));
+      writer.writeUint32(((number << 1) ^ (number >> 31)) >>> 0);
       break;
     }
     case "int64":
-      writer.writeVarint(BigInt.asUintN(64, requireInt64(value, field.name)));
+      writer.writeVarint(requireInt64(value, field.name));
       break;
     case "uint64":
       writer.writeVarint(requireUint64(value, field.name));
       break;
     case "sint64": {
       const integer = requireInt64(value, field.name);
-      writer.writeVarint(BigInt.asUintN(64, (integer << 1n) ^ (integer >> 63n)));
+      writer.writeVarint((integer << 1n) ^ (integer >> 63n));
       break;
     }
     case "fixed32":
@@ -989,13 +1849,11 @@ function writeScalarValue(
       break;
     case "bool":
       if (typeof value !== "boolean") throw new WireFormatError(`Field ${field.name} must be a boolean.`);
-      writer.writeVarint(value ? 1n : 0n);
+      writer.writeByte(value ? 1 : 0);
       break;
     case "string": {
       if (typeof value !== "string") throw new WireFormatError(`Field ${field.name} must be a string.`);
-      const bytes = encodeUtf8(value, field.utf8Validation !== "none");
-      writer.writeVarint(BigInt(bytes.length));
-      writer.writeBytes(bytes);
+      writer.writeString(value, field.utf8Validation !== "none");
       break;
     }
     case "bytes": {
@@ -1014,13 +1872,32 @@ function readFieldValue(
   options: DecodeOptions,
   depth: number,
   recursionLimit: number,
+  previous?: unknown,
 ): unknown {
   if (isMessageType(field.type)) {
     const descriptor = resolveMessageDescriptor(schema, field.type.message);
-    if (field.messageEncoding === "delimited") return decodeMessageBody(schema, descriptor, reader, options, depth + 1, recursionLimit, field.number);
-    const nested = reader.readSubReader();
-    const decoded = decodeMessageBody(schema, descriptor, nested, options, depth + 1, recursionLimit);
-    if (!nested.done) throw new WireFormatError(`Message ${descriptor.fullName} left unread bytes.`);
+    const initial = previous === undefined ? undefined : requireMessage(previous, descriptor.fullName);
+    if (field.messageEncoding === "delimited") {
+      return decodeMessageBody(schema, descriptor, reader, options, depth + 1, recursionLimit, field.number, initial);
+    }
+    const frame = reader.enterDelimited();
+    const start = reader.position;
+    const childDepth = depth + 1;
+    if (childDepth > recursionLimit) throw new WireFormatError(`Message recursion exceeds ${recursionLimit}.`);
+    const scalarFields = initial === undefined ? getScalarDecodeFields(descriptor) : undefined;
+    let decoded = scalarFields === undefined ? undefined
+      : decodeScalarMessage(schema, descriptor, scalarFields, reader, options, recursionLimit, childDepth);
+    if (decoded === undefined) {
+      if (scalarFields === undefined) {
+        decoded = decodeMessageBody(schema, descriptor, reader, options, childDepth, recursionLimit, undefined, initial);
+      } else {
+        // Replay registered extensions through the general decoder.
+        const bytes = reader.copyRange(start, reader.position + reader.remaining);
+        reader.readBytes(reader.remaining);
+        decoded = decodeMessageBody(schema, descriptor, new Reader(bytes), options, childDepth, recursionLimit);
+      }
+    }
+    reader.leaveDelimited(frame);
     return decoded;
   }
   return readScalarValue(reader, field.type, field.utf8Validation);
@@ -1031,29 +1908,26 @@ function readScalarValue(
   type: FieldType,
   utf8Validation: FieldDescriptor["utf8Validation"] = "verify",
 ): unknown {
-  if (typeof type !== "string") return Number(BigInt.asIntN(32, reader.readVarint()));
+  if (typeof type !== "string") return reader.readUint32() | 0;
   switch (type) {
-    case "int32": return Number(BigInt.asIntN(32, reader.readVarint()));
-    case "uint32": return Number(BigInt.asUintN(32, reader.readVarint()));
+    case "int32": return reader.readUint32() | 0;
+    case "uint32": return reader.readUint32();
     case "sint32": {
-      const value = Number(BigInt.asUintN(32, reader.readVarint()));
+      const value = reader.readUint32();
       return (value >>> 1) ^ -(value & 1);
     }
     case "int64": return BigInt.asIntN(64, reader.readVarint());
     case "uint64": return BigInt.asUintN(64, reader.readVarint());
-    case "sint64": {
-      const value = BigInt.asUintN(64, reader.readVarint());
-      return (value >> 1n) ^ -(value & 1n);
-    }
+    case "sint64": return reader.readSint64();
     case "fixed32": return reader.readFixed32();
     case "sfixed32": return reader.readSFixed32();
     case "float": return reader.readFloat32();
     case "fixed64": return reader.readFixed64();
     case "sfixed64": return reader.readSFixed64();
     case "double": return reader.readFloat64();
-    case "bool": return reader.readVarint() !== 0n;
-    case "string": return decodeUtf8(reader.readBytes(reader.readLength()), utf8Validation !== "none");
-    case "bytes": return reader.readBytes(reader.readLength()).slice();
+    case "bool": return reader.readBoolean();
+    case "string": return reader.readString(utf8Validation !== "none");
+    case "bytes": return new Uint8Array(reader.readBytes(reader.readLength()));
   }
 }
 
@@ -1072,11 +1946,13 @@ function skipField(reader: Reader, fieldNumber: number, wireType: number, depth:
       if (depth >= recursionLimit) throw new WireFormatError(`Group recursion exceeds ${recursionLimit}.`);
       while (!reader.done) {
         const tag = reader.readTag()!;
-        if (tag.wireType === 4) {
-          if (tag.fieldNumber !== fieldNumber) throw new WireFormatError(`Mismatched end-group tag ${tag.fieldNumber}; expected ${fieldNumber}.`);
+        const tagField = tag >>> 3;
+        const tagWire = tag & 7;
+        if (tagWire === 4) {
+          if (tagField !== fieldNumber) throw new WireFormatError(`Mismatched end-group tag ${tagField}; expected ${fieldNumber}.`);
           return;
         }
-        skipField(reader, tag.fieldNumber, tag.wireType, depth + 1, recursionLimit);
+        skipField(reader, tagField, tagWire, depth + 1, recursionLimit);
       }
       throw new WireFormatError(`Group field ${fieldNumber} was not terminated.`);
     }
@@ -1152,7 +2028,7 @@ function convertDefault(value: unknown, type: FieldType, schema: SchemaDescripto
   }
   if (type === "bytes") {
     if (value instanceof Uint8Array) return new Uint8Array(value);
-    if (typeof value === "string") return new TextEncoder().encode(value);
+    if (typeof value === "string") return utf8Encoder.encode(value);
   }
   if (typeof type === "string"
     && ["int32", "uint32", "sint32", "fixed32", "sfixed32", "float", "double"].includes(type)
@@ -1163,6 +2039,21 @@ function convertDefault(value: unknown, type: FieldType, schema: SchemaDescripto
 }
 
 function isDefault(schema: SchemaDescriptor, field: FieldDescriptor, value: unknown): boolean {
+  if (field.defaultValue === undefined && typeof field.type === "string") {
+    switch (field.type) {
+      case "string": return value === "";
+      case "bool": return value === false;
+      case "bytes": return value instanceof Uint8Array && value.length === 0;
+      case "float":
+      case "double": return Object.is(value, 0);
+      case "int64":
+      case "uint64":
+      case "sint64":
+      case "fixed64":
+      case "sfixed64": return value === 0n;
+      default: return value === 0;
+    }
+  }
   const defaultValue = defaultFieldValue(schema, field);
   if (value instanceof Uint8Array && defaultValue instanceof Uint8Array) {
     return value.length === defaultValue.length && value.every((byte, index) => byte === defaultValue[index]);
@@ -1212,24 +2103,64 @@ function encodeMapField(
   depth: number,
   recursionLimit: number,
 ): void {
+  assertMapValue(entries, field.name);
   let keys = Object.keys(entries);
-  if (options.deterministic) keys = keys.sort(compareMapKey);
   const keyType = field.mapKeyType!;
-  const { mapKeyType: _mapKeyType, oneof: _oneof, oneofPropertyName: _oneofPropertyName, ...valueBase } = field;
-  const keyField: FieldDescriptor = { ...valueBase, name: "key", propertyName: "key", jsonName: "key", number: 1, type: keyType, label: "optional", presence: "implicit", packed: false };
-  const valueField: FieldDescriptor = { ...valueBase, name: "value", propertyName: "value", jsonName: "value", number: 2, label: "optional", presence: "implicit", packed: false };
+  if (options.deterministic) keys.sort((left, right) => compareMapKey(keyType, left, right));
+  const { key: keyField, value: valueField } = getMapEntryFields(field);
   for (const key of keys) {
-    const entryWriter = new Writer();
-    const keyValue = convertMapKey(keyType, key);
-    if (!isDefault(schema, keyField, keyValue)) writeFieldValue(entryWriter, schema, keyField, keyValue, options, depth, recursionLimit);
-    const value = entries[key];
-    if (value !== undefined && value !== null && !isDefault(schema, valueField, value)) {
-      writeFieldValue(entryWriter, schema, valueField, value, options, depth, recursionLimit);
-    }
-    const bytes = entryWriter.finish();
     writer.writeTag(field.number, 2);
-    writer.writeVarint(BigInt(bytes.length));
-    writer.writeBytes(bytes);
+    const frame = writer.beginDelimited();
+    const keyValue = convertMapKey(keyType, key);
+    if (!isDefault(schema, keyField, keyValue)) writeFieldValue(writer, schema, keyField, keyValue, options, depth, recursionLimit);
+    const value = entries[key];
+    if (value !== undefined && value !== null && (isMessageType(valueField.type) || !isDefault(schema, valueField, value))) {
+      writeFieldValue(writer, schema, valueField, value, options, depth, recursionLimit);
+    }
+    writer.endDelimited(frame);
+  }
+}
+
+/** Check the object shapes used by generated and reflective encoders. */
+export function assertMapValue(value: unknown, name: string): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)
+    || Object.prototype.toString.call(value) !== "[object Object]") {
+    throw new WireFormatError(`Field ${name} must be an object.`);
+  }
+}
+
+const knownProperties = new WeakMap<MessageDescriptor, ReadonlySet<string>>();
+
+export function assertKnownFields(descriptor: MessageDescriptor, value: MessageValue): void {
+  let names = knownProperties.get(descriptor);
+  if (names === undefined) {
+    const properties = new Set(["$extensions"]);
+    for (const field of descriptor.fields) {
+      properties.add(field.oneof === undefined ? field.propertyName
+        : field.oneofPropertyName ?? toPropertyName(field.oneof));
+    }
+    knownProperties.set(descriptor, properties);
+    names = properties;
+  }
+  for (const name of Object.keys(value)) {
+    if (!names.has(name)) throw new WireFormatError(`Unknown field ${descriptor.fullName}.${name}.`);
+  }
+}
+
+export function assertOneofSelections(descriptor: MessageDescriptor, value: MessageValue): void {
+  for (const [name, fields] of descriptor.oneofs) {
+    const property = fields[0]?.oneofPropertyName ?? toPropertyName(name);
+    const selection = value[property];
+    if (selection === undefined || selection === null) continue;
+    if (typeof selection !== "object" || Array.isArray(selection) || !("case" in selection)) {
+      throw new WireFormatError(`Oneof ${descriptor.fullName}.${name} must be a selection.`);
+    }
+    const selected = selection as { case?: unknown; value?: unknown };
+    if (selected.case === undefined && selected.value === undefined) continue;
+    if (selected.value === undefined || selected.value === null
+      || !fields.some((field) => field.propertyName === selected.case)) {
+      throw new WireFormatError(`Oneof ${descriptor.fullName}.${name} has an invalid selection.`);
+    }
   }
 }
 
@@ -1240,32 +2171,44 @@ function convertMapKey(type: ScalarType, key: string): unknown {
   return Number(key);
 }
 
-function compareMapKey(left: string, right: string): number {
-  if (left === right) return 0;
-  if (left === "true" || left === "false") return left === "false" ? -1 : 1;
-  const a = BigIntOrNumber(left);
-  const b = BigIntOrNumber(right);
-  if (a !== undefined && b !== undefined) return a < b ? -1 : a > b ? 1 : 0;
-  return left < right ? -1 : 1;
+function compareMapKey(type: ScalarType, left: string, right: string): number {
+  if (type === "string" || type === "bool") return compareText(left, right);
+  const a = convertMapKey(type, left) as number | bigint;
+  const b = convertMapKey(type, right) as number | bigint;
+  return a < b ? -1 : a > b ? 1 : compareText(left, right);
 }
 
 function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function BigIntOrNumber(value: string): bigint | number | undefined {
-  if (/^-?\d+$/.test(value)) return BigInt(value);
-  return undefined;
-}
-
 export function assertInitialized(
   schema: SchemaDescriptor,
   message: MessageDescriptor | string,
   value: object,
+  recursionLimit = 100,
 ): void {
   const descriptor = resolveMessageDescriptor(schema, message);
+  assertInitializedAtDepth(schema, descriptor, value, 0, checkedRecursionLimit(recursionLimit));
+}
+
+function assertInitializedAtDepth(
+  schema: SchemaDescriptor,
+  descriptor: MessageDescriptor,
+  value: object,
+  depth: number,
+  recursionLimit: number,
+): void {
   const messageValue = requireMessage(value, descriptor.fullName);
-  if (!isInitialized(schema, descriptor, messageValue)) throw new WireFormatError(`Message ${descriptor.fullName} is missing a required field.`);
+  if (!isInitializedAtDepth(schema, descriptor, messageValue, depth, recursionLimit)) {
+    throw new WireFormatError(`Message ${descriptor.fullName} is missing a required field.`);
+  }
+}
+
+function checkedRecursionLimit(limit: number | undefined): number {
+  if (limit === undefined) return 100;
+  if (!Number.isSafeInteger(limit)) throw new WireFormatError("Message recursion limit must be a safe integer.");
+  return Math.min(limit, MAX_MESSAGE_RECURSION);
 }
 
 function requireMessage(value: unknown, name: string): MessageValue {
@@ -1282,12 +2225,13 @@ function setUnknownFields(value: MessageValue, unknown: readonly Uint8Array[]): 
 }
 
 function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: true });
+  // Messages and maps created by the runtime have null prototypes.
+  target[key] = value;
 }
 
 function cloneFieldValue(schema: SchemaDescriptor, field: FieldDescriptor, value: unknown): unknown {
   if (value === null || value === undefined) return value;
-  if (value instanceof Uint8Array) return value.slice();
+  if (value instanceof Uint8Array) return new Uint8Array(value);
   if (isMessageType(field.type)) return cloneMessage(schema, field.type.message, value as Record<string, unknown>);
   return value;
 }
@@ -1296,7 +2240,7 @@ function isMessageType(type: FieldType): type is { readonly message: string } {
   return typeof type !== "string" && "message" in type;
 }
 
-function isMessageSetDescriptor(descriptor: MessageDescriptor): boolean {
+export function isMessageSetDescriptor(descriptor: MessageDescriptor): boolean {
   for (let index = descriptor.options.length - 1; index >= 0; index--) {
     const option = descriptor.options[index]!;
     if (option.name === "message_set_wire_format") return option.value === true;
@@ -1342,7 +2286,8 @@ function requireNumber(value: unknown, name: string): number {
 }
 
 function writeInt32(writer: Writer, value: number): void {
-  writer.writeVarint(BigInt.asUintN(64, BigInt(value)));
+  if (value >= 0) writer.writeUint32(value);
+  else writer.writeVarint(BigInt.asUintN(64, BigInt(value)));
 }
 
 function encodeUtf8(value: string, verify = true): Uint8Array {
@@ -1358,12 +2303,12 @@ function encodeUtf8(value: string, verify = true): Uint8Array {
       }
     }
   }
-  return new TextEncoder().encode(value);
+  return utf8Encoder.encode(value);
 }
 
 function decodeUtf8(bytes: Uint8Array, verify = true): string {
   try {
-    return new TextDecoder("utf-8", { fatal: verify }).decode(bytes);
+    return (verify ? strictUtf8Decoder : lenientUtf8Decoder).decode(bytes);
   } catch {
     throw new WireFormatError("String field contains invalid UTF-8.");
   }

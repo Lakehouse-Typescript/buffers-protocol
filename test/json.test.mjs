@@ -85,7 +85,7 @@ test("prioritizes effective JSON names over another field's proto name", () => {
   assert.equal(decoded.alias, "custom JSON name");
 });
 
-test("applies last-wins semantics to duplicate field spellings and oneof values", () => {
+test("applies last-wins semantics to duplicate fields and optionally rejects them", () => {
   const descriptors = schema(`
     syntax = "proto3";
     message Fields {
@@ -105,8 +105,6 @@ test("applies last-wins semantics to duplicate field spellings and oneof values"
     "items": null,
     "counts": {"a": 1},
     "counts": null,
-    "second": "earlier",
-    "first": "middle",
     "second": "last"
   }`);
   assert.equal(value.explicitValue, 2);
@@ -119,9 +117,13 @@ test("applies last-wins semantics to duplicate field spellings and oneof values"
   assert.deepEqual(preserved.choice, { case: "first", value: "set" });
   const cleared = parseMessageJson(descriptors, "Fields", `{"first":"set","first":null}`);
   assert.equal(cleared.choice, undefined);
-  const objectInput = fromJson(descriptors, "Fields", { explicitValue: 1, explicit_value: 2, first: "a", second: "b" });
+  const objectInput = fromJson(descriptors, "Fields", { explicitValue: 1, explicit_value: 2 });
   assert.equal(objectInput.explicitValue, 2);
-  assert.deepEqual(objectInput.choice, { case: "second", value: "b" });
+  assert.deepEqual(fromJson(descriptors, "Fields", { first: "a", second: "b" }).choice, { case: "second", value: "b" });
+  assert.deepEqual(parseMessageJson(descriptors, "Fields", `{"first":"a","second":"b"}`).choice, { case: "second", value: "b" });
+  assert.throws(() => fromJson(descriptors, "Fields", { first: "a", second: "b" }, { rejectDuplicateFields: true }), /Multiple fields from oneof/);
+  assert.throws(() => parseMessageJson(descriptors, "Fields", `{"first":"a","first":"b"}`, { rejectDuplicateFields: true }), /Duplicate JSON field/);
+  assert.throws(() => parseMessageJson(descriptors, "Fields", `{"explicitValue":1,"explicit_value":2}`, { rejectDuplicateFields: true }), /Duplicate JSON field/);
 });
 
 test("maps ProtoJSON names, enums, base64, maps, oneofs, and 64-bit integers", () => {
@@ -213,7 +215,7 @@ test("round-trips well-known types through their ProtoJSON representations", () 
     "title": "hello",
     "data": {"message": "hi", "values": [1, null, true]},
     "arbitrary": null,
-    "any": {"@type": "type.googleapis.com/json.Child", "name": "Ada"}
+    "any": {"@type": "type.googleapis.com/json.Child", "name": "User01"}
   }`);
   assert.equal(value.at.seconds, 0n);
   assert.equal(value.at.nanos, 123_456_000);
@@ -230,7 +232,7 @@ test("round-trips well-known types through their ProtoJSON representations", () 
   assert.equal(output.title, "hello");
   assert.deepEqual(JSON.parse(JSON.stringify(output.data)), { message: "hi", values: [1, null, true] });
   assert.equal(output.arbitrary, null);
-  assert.deepEqual(JSON.parse(JSON.stringify(output.any)), { "@type": "type.googleapis.com/json.Child", name: "Ada" });
+  assert.deepEqual(JSON.parse(JSON.stringify(output.any)), { "@type": "type.googleapis.com/json.Child", name: "User01" });
 
   const absentTitle = fromJson(descriptors, "google.protobuf.StringValue", null);
   assert.equal(absentTitle.value, "");
@@ -352,7 +354,7 @@ test("applies JSON output options and validates repeated, map, enum, and byte va
   assert.throws(() => fromJson(descriptors, "Options", { labels: { maybe: "value" } }), /Invalid bool map key/);
   assert.throws(() => fromJson(descriptors, "Options", { labels: { true: null } }), /cannot contain null values/);
   assert.throws(() => fromJson(descriptors, "Options", { payload: "+_8" }), /Invalid base64 value/);
-  assert.throws(() => fromJson(descriptors, "Options", { payload: "AB==" }), /padding bits/);
+  assert.deepEqual(fromJson(descriptors, "Options", { payload: "AB==" }).payload, Uint8Array.of(0));
   assert.throws(() => toJson(descriptors, "Options", { payload: "bytes" }), /Uint8Array/);
   assert.throws(() => toJson(descriptors, "Options", { state: 1.5 }), /must be integers/);
   assert.throws(() => fromJson(descriptors, "Options", { state: "MISSING" }), /Unknown enum value/);
@@ -462,7 +464,7 @@ test("covers scalar edge cases, Any validation, WKT values, and lossless JSON pa
   assert.equal(parseMessageJson(descriptors, "EdgeCases", `{"state":1}`).state, 1);
   assert.equal(fromJson(descriptors, "EdgeCases", { ratio: 1.5 }).ratio, 1.5);
   assert.equal(parseMessageJson(descriptors, "EdgeCases", `{"ratio":2.5}`).ratio, 2.5);
-  assert.equal(fromJson(descriptors, "EdgeCases", { name: "Ada" }).name, "Ada");
+  assert.equal(fromJson(descriptors, "EdgeCases", { name: "User01" }).name, "User01");
   assert.throws(() => fromJson(descriptors, "EdgeCases", { count: "-1" }), /uint64 range/);
   assert.throws(() => parseMessageJson(descriptors, "EdgeCases", `{"count":1e999}`), /integer JSON number/);
   assert.throws(() => fromJson(descriptors, "EdgeCases", { ratio: "not-a-float" }), /floating-point special string/);
@@ -479,7 +481,8 @@ test("covers scalar edge cases, Any validation, WKT values, and lossless JSON pa
   const defaults = toJson(descriptors, "EdgeCases", { state: 1, payload: Uint8Array.of(97, 98, 99) });
   assert.deepEqual(Object.keys(defaults), []);
   assert.equal(toJson(descriptors, "EdgeCases", { state: 1 }, { emitDefaultValues: true }).state, "READY");
-  assert.throws(() => toJson(descriptors, "google.protobuf.Any", { typeUrl: "", value: new Uint8Array() }), /requires a typeUrl/);
+  assert.deepEqual(toJson(descriptors, "google.protobuf.Any", { typeUrl: "", value: new Uint8Array() }), {});
+  assert.throws(() => toJson(descriptors, "google.protobuf.Any", { typeUrl: "", value: Uint8Array.of(1) }), /requires a typeUrl/);
 
   assert.equal(fromJson(descriptors, "google.protobuf.Value", 2.5).kind.value, 2.5);
   assert.equal(fromJson(descriptors, "google.protobuf.Value", { x: 1 }).kind.case, "structValue");

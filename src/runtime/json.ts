@@ -8,7 +8,7 @@ import type {
 } from "../schema.js";
 import { resolveMessageDescriptor } from "./registry.js";
 import { ExtensionSet } from "./extensions.js";
-import { assertInitialized, createMessage, decodeMessage, encodeMessage, type MessageValue, WireFormatError } from "./wire.js";
+import { assertInitialized, createMessage, decodeMessage, encodeMessage, MAX_MESSAGE_RECURSION, type MessageValue, WireFormatError } from "./wire.js";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -17,12 +17,15 @@ class JsonNumberToken {
 }
 
 const jsonObjectEntriesSymbol = Symbol("protobuf JSON object entries");
+const ignoredEnumValue = Symbol("ignored protobuf JSON enum value");
 
 export interface JsonOptions {
   readonly emitDefaultValues?: boolean;
   readonly useProtoFieldNames?: boolean;
   readonly enumsAsNumbers?: boolean;
   readonly ignoreUnknownFields?: boolean;
+  /** Reject repeated field names, aliases and conflicting oneof members. */
+  readonly rejectDuplicateFields?: boolean;
   readonly sortMapKeys?: boolean;
   readonly recursionLimit?: number;
 }
@@ -57,8 +60,9 @@ export function toJson(
   options: JsonOptions = {},
 ): JsonValue {
   const descriptor = resolveMessageDescriptor(schema, message);
-  assertInitialized(schema, descriptor, value);
-  return messageToJson(schema, descriptor, value as Record<string, unknown>, options, 0, options.recursionLimit ?? 100);
+  const recursionLimit = checkedJsonRecursionLimit(options.recursionLimit);
+  assertInitialized(schema, descriptor, value, MAX_MESSAGE_RECURSION);
+  return messageToJson(schema, descriptor, value as Record<string, unknown>, options, 0, recursionLimit);
 }
 
 export function fromJson(
@@ -68,8 +72,9 @@ export function fromJson(
   options: JsonOptions = {},
 ): MessageValue {
   const descriptor = resolveMessageDescriptor(schema, message);
-  const value = messageFromJson(schema, descriptor, json, options, 0, options.recursionLimit ?? 100);
-  assertInitialized(schema, descriptor, value);
+  const recursionLimit = checkedJsonRecursionLimit(options.recursionLimit);
+  const value = messageFromJson(schema, descriptor, json, options, 0, recursionLimit);
+  assertInitialized(schema, descriptor, value, MAX_MESSAGE_RECURSION);
   return value;
 }
 
@@ -79,7 +84,18 @@ export function stringifyMessage(
   value: object,
   options: JsonOptions & { readonly space?: string | number } = {},
 ): string {
-  return JSON.stringify(toJson(schema, message, value, options), null, options.space);
+  const json = toJson(schema, message, value, options);
+  const rawJSON = (JSON as typeof JSON & { rawJSON?: (text: string) => unknown }).rawJSON;
+  if (rawJSON) {
+    return JSON.stringify(json, (_key, item: unknown) =>
+      typeof item === "number" && Object.is(item, -0) ? rawJSON("-0.0") : item, options.space);
+  }
+  const serialized = JSON.stringify(json, null, options.space);
+  let marker = "__protobuf_negative_zero__";
+  while (serialized.includes(JSON.stringify(marker))) marker += "_";
+  return JSON.stringify(json, (_key, item: unknown) =>
+    typeof item === "number" && Object.is(item, -0) ? marker : item, options.space)
+    .replaceAll(JSON.stringify(marker), "-0.0");
 }
 
 export function parseMessageJson(
@@ -89,7 +105,7 @@ export function parseMessageJson(
   options: JsonOptions = {},
 ): MessageValue {
   try {
-    return fromJson(schema, message, parseLosslessJson(json, options.recursionLimit ?? 100), options);
+    return fromJson(schema, message, parseLosslessJson(json, checkedJsonRecursionLimit(options.recursionLimit)), options);
   } catch (error) {
     if (error instanceof WireFormatError) throw error;
     throw new WireFormatError(`Invalid ProtoJSON: ${error instanceof Error ? error.message : String(error)}`);
@@ -109,10 +125,10 @@ function messageToJson(
   if (fullName === "google.protobuf.Timestamp") return timestampToJson(value);
   if (fullName === "google.protobuf.Duration") return durationToJson(value);
   if (fullName === "google.protobuf.FieldMask") return fieldMaskToJson(value);
-  if (fullName === "google.protobuf.Any") return anyToJson(schema, value, options, depth + 1, recursionLimit);
-  if (fullName === "google.protobuf.Struct") return structToJson(schema, value, options, depth + 1, recursionLimit);
-  if (fullName === "google.protobuf.ListValue") return listValueToJson(schema, value, options, depth + 1, recursionLimit);
-  if (fullName === "google.protobuf.Value") return valueToJson(schema, value, options, depth + 1, recursionLimit);
+  if (fullName === "google.protobuf.Any") return anyToJson(schema, value, options, depth, recursionLimit);
+  if (fullName === "google.protobuf.Struct") return structToJson(schema, value, options, depth, recursionLimit);
+  if (fullName === "google.protobuf.ListValue") return listValueToJson(schema, value, options, depth, recursionLimit);
+  if (fullName === "google.protobuf.Value") return valueToJson(schema, value, options, depth, recursionLimit);
   const wrapperType = wrapperTypes.get(fullName);
   if (wrapperType !== undefined) {
     return scalarToJson(wrapperType, (value as Record<string, unknown>).value);
@@ -183,10 +199,10 @@ function messageFromJson(
   if (fullName === "google.protobuf.Timestamp") return timestampFromJson(schema, descriptor, json);
   if (fullName === "google.protobuf.Duration") return durationFromJson(schema, descriptor, json);
   if (fullName === "google.protobuf.FieldMask") return fieldMaskFromJson(schema, descriptor, json);
-  if (fullName === "google.protobuf.Any") return anyFromJson(schema, descriptor, json, options, depth + 1, recursionLimit);
-  if (fullName === "google.protobuf.Struct") return structFromJson(schema, descriptor, json, options, depth + 1, recursionLimit);
-  if (fullName === "google.protobuf.ListValue") return listValueFromJson(schema, descriptor, json, options, depth + 1, recursionLimit);
-  if (fullName === "google.protobuf.Value") return valueFromJson(schema, descriptor, json, options, depth + 1, recursionLimit);
+  if (fullName === "google.protobuf.Any") return anyFromJson(schema, descriptor, json, options, depth, recursionLimit);
+  if (fullName === "google.protobuf.Struct") return structFromJson(schema, descriptor, json, options, depth, recursionLimit);
+  if (fullName === "google.protobuf.ListValue") return listValueFromJson(schema, descriptor, json, options, depth, recursionLimit);
+  if (fullName === "google.protobuf.Value") return valueFromJson(schema, descriptor, json, options, depth, recursionLimit);
   const wrapperType = wrapperTypes.get(fullName);
   if (wrapperType !== undefined) {
     const wrapped = createMessage(schema, descriptor);
@@ -197,12 +213,19 @@ function messageFromJson(
   if (!isJsonObject(json)) throw new WireFormatError(`Message ${fullName} must be represented by a JSON object.`);
   const output = createMessage(schema, descriptor);
   const defaults = createMessage(schema, descriptor);
+  const seenFields = options.rejectDuplicateFields ? new Set<FieldDescriptor>() : undefined;
+  const checkDuplicate = (field: FieldDescriptor): void => {
+    if (seenFields === undefined) return;
+    if (seenFields.has(field)) throw new WireFormatError(`Duplicate JSON field ${field.name} in ${fullName}.`);
+    seenFields.add(field);
+  };
   for (const [key, rawValue] of jsonObjectEntries(json)) {
     const field = descriptor.fields.find((candidate) => candidate.jsonName === key)
       ?? descriptor.fields.find((candidate) => candidate.name === key);
     if (field === undefined) {
       const extension = findJsonExtension(schema, descriptor.fullName, key);
       if (extension !== undefined) {
+        checkDuplicate(extension.field);
         if (extension.field.label === "repeated") {
           if (rawValue === null) {
             output.$extensions!.delete(extension);
@@ -210,9 +233,10 @@ function messageFromJson(
           }
           if (!Array.isArray(rawValue)) throw new WireFormatError(`Extension ${extension.fullName} must be a JSON array.`);
           if (rawValue.some((item) => item === null)) throw new WireFormatError(`Repeated extension ${extension.fullName} cannot contain null.`);
-          output.$extensions!.set(extension, rawValue.map((item) => fieldValueFromJson(schema, extension.field, item, options, depth + 1, recursionLimit)));
+          output.$extensions!.set(extension, repeatedValuesFromJson(schema, extension.field, rawValue, options, depth + 1, recursionLimit));
         } else if (rawValue !== null || isNullJsonValueField(extension.field.type)) {
-          output.$extensions!.set(extension, fieldValueFromJson(schema, extension.field, rawValue, options, depth + 1, recursionLimit));
+          const value = fieldValueFromJson(schema, extension.field, rawValue, options, depth + 1, recursionLimit);
+          if (value !== ignoredEnumValue) output.$extensions!.set(extension, value);
         } else {
           output.$extensions!.delete(extension);
         }
@@ -221,6 +245,7 @@ function messageFromJson(
       if (options.ignoreUnknownFields) continue;
       throw new WireFormatError(`Unknown JSON field ${JSON.stringify(key)} in ${fullName}.`);
     }
+    checkDuplicate(field);
     if (field.label === "repeated" && field.mapKeyType === undefined) {
       if (rawValue === null) {
         setOwn(output, field.propertyName, []);
@@ -228,7 +253,7 @@ function messageFromJson(
       }
       if (!Array.isArray(rawValue)) throw new WireFormatError(`Field ${field.name} must be a JSON array.`);
       if (rawValue.some((item) => item === null)) throw new WireFormatError(`Repeated field ${field.name} cannot contain null.`);
-      setOwn(output, field.propertyName, rawValue.map((item) => fieldValueFromJson(schema, field, item, options, depth + 1, recursionLimit)));
+      setOwn(output, field.propertyName, repeatedValuesFromJson(schema, field, rawValue, options, depth + 1, recursionLimit));
     } else if (field.mapKeyType !== undefined) {
       if (rawValue === null) {
         setOwn(output, field.propertyName, Object.create(null) as Record<string, unknown>);
@@ -236,12 +261,13 @@ function messageFromJson(
       }
       if (!isJsonObject(rawValue)) throw new WireFormatError(`Map field ${field.name} must be a JSON object.`);
       const map = Object.create(null) as Record<string, unknown>;
-      for (const [keyValue, item] of Object.entries(rawValue)) {
+      for (const [keyValue, item] of jsonObjectEntries(rawValue)) {
         if (item === null && !isNullJsonValueField(field.type)) {
           throw new WireFormatError(`Map field ${field.name} cannot contain null values.`);
         }
         const normalizedKey = parseMapKey(field.mapKeyType, keyValue);
-        setOwn(map, normalizedKey, fieldValueFromJson(schema, field, item, options, depth + 1, recursionLimit));
+        const value = fieldValueFromJson(schema, field, item, options, depth + 1, recursionLimit);
+        if (value !== ignoredEnumValue) setOwn(map, normalizedKey, value);
       }
       setOwn(output, field.propertyName, map);
     } else if (rawValue === null && !isNullJsonValueField(field.type)) {
@@ -249,8 +275,13 @@ function messageFromJson(
       continue;
     } else {
       const value = fieldValueFromJson(schema, field, rawValue, options, depth + 1, recursionLimit);
+      if (value === ignoredEnumValue) continue;
       if (field.oneof !== undefined) {
         const property = field.oneofPropertyName ?? toPropertyName(field.oneof);
+        const active = output[property] as { case?: string } | undefined;
+        if (options.rejectDuplicateFields && active !== undefined && active.case !== field.propertyName) {
+          throw new WireFormatError(`Multiple fields from oneof ${field.oneof} in ${fullName}.`);
+        }
         setOwn(output, property, { case: field.propertyName, value });
       } else {
         setOwn(output, field.propertyName, value);
@@ -258,6 +289,22 @@ function messageFromJson(
     }
   }
   return output;
+}
+
+function repeatedValuesFromJson(
+  schema: SchemaDescriptor,
+  field: FieldDescriptor,
+  values: unknown[],
+  options: JsonOptions,
+  depth: number,
+  recursionLimit: number,
+): unknown[] {
+  const result: unknown[] = [];
+  for (const item of values) {
+    const value = fieldValueFromJson(schema, field, item, options, depth, recursionLimit);
+    if (value !== ignoredEnumValue) result.push(value);
+  }
+  return result;
 }
 
 function findJsonExtension(schema: SchemaDescriptor, extendee: string, key: string) {
@@ -278,7 +325,7 @@ function fieldValueToJson(
   if (typeof field.type !== "string") {
     if ("enum" in field.type) return enumToJson(schema, field.type.enum, value, options);
     const descriptor = resolveMessageDescriptor(schema, field.type.message);
-    return messageToJson(schema, descriptor, value as Record<string, unknown>, options, depth + 1, recursionLimit);
+    return messageToJson(schema, descriptor, value as Record<string, unknown>, options, depth, recursionLimit);
   }
   return scalarToJson(field.type, value);
 }
@@ -292,9 +339,9 @@ function fieldValueFromJson(
   recursionLimit: number,
 ): unknown {
   if (typeof field.type !== "string") {
-    if ("enum" in field.type) return enumFromJson(schema, field.type.enum, value);
+    if ("enum" in field.type) return enumFromJson(schema, field.type.enum, value, options);
     const descriptor = resolveMessageDescriptor(schema, field.type.message);
-    return messageFromJson(schema, descriptor, value, options, depth + 1, recursionLimit);
+    return messageFromJson(schema, descriptor, value, options, depth, recursionLimit);
   }
   return scalarFromJson(field.type, value);
 }
@@ -329,7 +376,7 @@ function scalarToJson(type: ScalarType, value: unknown): JsonValue {
       return value;
     case "string":
       if (typeof value !== "string") throw new WireFormatError("String values must be strings.");
-      return value;
+      return validateUnicode(value);
     default:
       if (typeof value !== "number" || !Number.isInteger(value)) throw new WireFormatError("32-bit integer values must be integers.");
       if (type.startsWith("u") || type === "fixed32") {
@@ -344,7 +391,7 @@ function scalarToJson(type: ScalarType, value: unknown): JsonValue {
 function scalarFromJson(type: ScalarType, value: unknown): unknown {
   if (type === "string") {
     if (typeof value !== "string") throw new WireFormatError("Expected a JSON string.");
-    return value;
+    return validateUnicode(value);
   }
   if (type === "bytes") {
     if (typeof value !== "string") throw new WireFormatError("Expected a base64 JSON string.");
@@ -355,19 +402,23 @@ function scalarFromJson(type: ScalarType, value: unknown): unknown {
     return value;
   }
   if (type === "float" || type === "double") {
+    let number: number;
     if (value instanceof JsonNumberToken) {
-      const number = Number(value.raw);
-      if (!Number.isFinite(number)) throw new WireFormatError("Floating-point JSON number is outside the finite range.");
-      return number;
+      number = Number(value.raw);
+    } else if (typeof value === "number") {
+      number = value;
+    } else if (value === "NaN") return Number.NaN;
+    else if (value === "Infinity") return Infinity;
+    else if (value === "-Infinity") return -Infinity;
+    else if (typeof value === "string" && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value)) {
+      number = Number(value);
+    } else throw new WireFormatError("Expected a JSON number or a floating-point special string.");
+    if (!Number.isFinite(number)) {
+      if (typeof value === "number") throw new WireFormatError("Expected a finite JSON number or a floating-point special string.");
+      throw new WireFormatError("Floating-point JSON number is outside the finite range.");
     }
-    if (typeof value === "number") {
-      if (!Number.isFinite(value)) throw new WireFormatError("Expected a finite JSON number or a floating-point special string.");
-      return value;
-    }
-    if (value === "NaN") return Number.NaN;
-    if (value === "Infinity") return Infinity;
-    if (value === "-Infinity") return -Infinity;
-    throw new WireFormatError("Expected a JSON number or a floating-point special string.");
+    if (type === "float" && !Number.isFinite(Math.fround(number))) throw new WireFormatError("Floating-point JSON number is outside the finite range.");
+    return number;
   }
   const number = value instanceof JsonNumberToken && type.endsWith("64")
     ? parseJsonNumberInteger(value.raw)
@@ -399,7 +450,7 @@ function enumToJson(schema: SchemaDescriptor, enumName: string, value: unknown, 
   return enumeration.jsonNameByNumber.get(value) ?? enumeration.namesByNumber.get(value)?.[0] ?? value;
 }
 
-function enumFromJson(schema: SchemaDescriptor, enumName: string, value: unknown): number {
+function enumFromJson(schema: SchemaDescriptor, enumName: string, value: unknown, options: JsonOptions): number | typeof ignoredEnumValue {
   if (enumName === "google.protobuf.NullValue" && value === null) return 0;
   const enumeration = requireEnum(schema, enumName);
   if (typeof value === "bigint") {
@@ -417,7 +468,10 @@ function enumFromJson(schema: SchemaDescriptor, enumName: string, value: unknown
   }
   if (typeof value !== "string") throw new WireFormatError(`Expected a name or integer for enum ${enumName}.`);
   const numeric = enumeration.values.get(value) ?? enumeration.numberByJsonName.get(value);
-  if (numeric === undefined) throw new WireFormatError(`Unknown enum value ${JSON.stringify(value)} for ${enumName}.`);
+  if (numeric === undefined) {
+    if (options.ignoreUnknownFields) return ignoredEnumValue;
+    throw new WireFormatError(`Unknown enum value ${JSON.stringify(value)} for ${enumName}.`);
+  }
   return numeric;
 }
 
@@ -429,7 +483,8 @@ function anyToJson(
   recursionLimit: number,
 ): JsonValue {
   const typeUrl = value.typeUrl;
-  const bytes = value.value;
+  const bytes = value.value ?? new Uint8Array();
+  if ((typeUrl === "" || typeUrl === undefined) && bytes instanceof Uint8Array && bytes.length === 0) return {};
   if (typeof typeUrl !== "string" || typeUrl.length === 0 || !(bytes instanceof Uint8Array)) {
     throw new WireFormatError("google.protobuf.Any requires a typeUrl and Uint8Array value.");
   }
@@ -455,6 +510,7 @@ function anyFromJson(
   recursionLimit: number,
 ): MessageValue {
   if (!isJsonObject(json)) throw new WireFormatError("google.protobuf.Any must be represented by a JSON object.");
+  if (Object.keys(json).length === 0) return createMessage(schema, descriptor);
   const typeUrl = json["@type"];
   if (typeof typeUrl !== "string" || typeUrl.length === 0) throw new WireFormatError("google.protobuf.Any requires a string @type field.");
   const typeName = typeUrl.slice(typeUrl.lastIndexOf("/") + 1);
@@ -480,7 +536,7 @@ function anyFromJson(
 function structToJson(schema: SchemaDescriptor, value: Record<string, unknown>, options: JsonOptions, depth: number, recursionLimit: number): JsonValue {
   const fields = value.fields as Record<string, unknown> | undefined;
   const output: { [key: string]: JsonValue } = Object.create(null) as { [key: string]: JsonValue };
-  for (const [key, item] of Object.entries(fields ?? {})) setOwn(output, key, valueToJson(schema, item as Record<string, unknown>, options, depth + 1, recursionLimit));
+  for (const [key, item] of Object.entries(fields ?? {})) setOwn(output, validateUnicode(key), valueToJson(schema, item as Record<string, unknown>, options, depth + 1, recursionLimit));
   return output;
 }
 
@@ -494,7 +550,7 @@ function structFromJson(
 ): MessageValue {
   if (!isJsonObject(json)) throw new WireFormatError("google.protobuf.Struct must be represented by a JSON object.");
   const fields: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const [key, item] of Object.entries(json)) setOwn(fields, key, valueFromJson(schema, resolveMessageDescriptor(schema, "google.protobuf.Value"), item, options, depth + 1, recursionLimit));
+  for (const [key, item] of jsonObjectEntries(json)) setOwn(fields, validateUnicode(key), valueFromJson(schema, resolveMessageDescriptor(schema, "google.protobuf.Value"), item, options, depth + 1, recursionLimit));
   return createMessage(schema, descriptor, { fields });
 }
 
@@ -558,7 +614,7 @@ function valueFromJson(
     return createMessage(schema, descriptor, { kind: { case: "numberValue", value: number } });
   }
   if (typeof json === "bigint") throw new WireFormatError("google.protobuf.Value numbers must be JSON numbers.");
-  if (typeof json === "string") return createMessage(schema, descriptor, { kind: { case: "stringValue", value: json } });
+  if (typeof json === "string") return createMessage(schema, descriptor, { kind: { case: "stringValue", value: validateUnicode(json) } });
   if (Array.isArray(json)) {
     return createMessage(schema, descriptor, {
       kind: { case: "listValue", value: listValueFromJson(schema, resolveMessageDescriptor(schema, "google.protobuf.ListValue"), json, options, depth + 1, recursionLimit) },
@@ -657,11 +713,15 @@ function durationFromJson(schema: SchemaDescriptor, descriptor: MessageDescripto
 
 function fieldMaskToJson(value: Record<string, unknown>): string {
   const paths = (value.paths as string[] | undefined) ?? [];
-  return paths.map((path) => path.split(".").map(snakeToCamel).join(".")).join(",");
+  return paths.map((path) => {
+    if (!/^(?:[a-z0-9.]|_[a-z])*$/.test(path)) throw new WireFormatError("FieldMask path cannot be represented in ProtoJSON.");
+    return snakeToCamel(path);
+  }).join(",");
 }
 
 function fieldMaskFromJson(schema: SchemaDescriptor, descriptor: MessageDescriptor, json: unknown): MessageValue {
   if (typeof json !== "string") throw new WireFormatError("google.protobuf.FieldMask must be represented by a string.");
+  if (!/^[A-Za-z0-9.,]*$/.test(json)) throw new WireFormatError("Invalid ProtoJSON FieldMask character.");
   const paths = json === "" ? [] : json.split(",").map((path) => path.split(".").map(camelToSnake).join("."));
   return createMessage(schema, descriptor, { paths });
 }
@@ -705,7 +765,7 @@ function isDefaultValue(schema: SchemaDescriptor, field: FieldDescriptor, value:
     case "fixed64":
     case "sfixed64": return value === 0n;
     case "float":
-    case "double": return value === 0 || Object.is(value, -0);
+    case "double": return Object.is(value, 0);
     default: return value === 0;
   }
 }
@@ -777,7 +837,7 @@ function compareMapKey(type: NonNullable<FieldDescriptor["mapKeyType"]>, left: s
 }
 
 function parseMapKey(type: NonNullable<FieldDescriptor["mapKeyType"]>, value: string): string {
-  if (type === "string") return value;
+  if (type === "string") return validateUnicode(value);
   if (type === "bool") {
     if (value !== "true" && value !== "false") throw new WireFormatError(`Invalid bool map key ${JSON.stringify(value)}.`);
     return value;
@@ -874,14 +934,30 @@ function decodeBase64(value: string): Uint8Array {
     const c = chars[2] === "=" ? 0 : alphabet.indexOf(chars[2]!);
     const d = chars[3] === "=" ? 0 : alphabet.indexOf(chars[3]!);
     if (a < 0 || b < 0 || c < 0 || d < 0) throw new WireFormatError("Invalid base64 value.");
-    if (chars[2] === "=" && (b & 15) !== 0 || chars[3] === "=" && chars[2] !== "=" && (c & 3) !== 0) {
-      throw new WireFormatError("Invalid base64 padding bits.");
-    }
     output.push((a << 2) | (b >> 4));
     if (chars[2] !== "=") output.push(((b & 15) << 4) | (c >> 2));
     if (chars[3] !== "=") output.push(((c & 3) << 6) | d);
   }
   return Uint8Array.from(output);
+}
+
+function validateUnicode(value: string): string {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(++index);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new WireFormatError("String contains an unpaired UTF-16 surrogate.");
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new WireFormatError("String contains an unpaired UTF-16 surrogate.");
+    }
+  }
+  return value;
+}
+
+function checkedJsonRecursionLimit(limit: number | undefined): number {
+  if (limit === undefined) return 100;
+  if (!Number.isSafeInteger(limit)) throw new WireFormatError("JSON recursion limit must be a safe integer.");
+  return Math.min(limit, MAX_MESSAGE_RECURSION);
 }
 
 function parseLosslessJson(source: string, recursionLimit: number): unknown {
@@ -896,11 +972,13 @@ function parseLosslessJson(source: string, recursionLimit: number): unknown {
     while (offset < source.length) {
       const character = source[offset++]!;
       if (character === '"') {
+        let result: string;
         try {
-          return JSON.parse(source.slice(start, offset)) as string;
+          result = JSON.parse(source.slice(start, offset)) as string;
         } catch (error) {
           throw new WireFormatError(`Invalid ProtoJSON string: ${error instanceof Error ? error.message : String(error)}`);
         }
+        return validateUnicode(result);
       }
       if (character === "\\") offset++;
       else if (character.charCodeAt(0) < 0x20) throw new WireFormatError("Invalid ProtoJSON: unescaped control character.");
@@ -908,7 +986,8 @@ function parseLosslessJson(source: string, recursionLimit: number): unknown {
     throw new WireFormatError("Invalid ProtoJSON: unterminated string.");
   };
   const parseValue = (depth: number): unknown => {
-    if (depth > recursionLimit) throw new WireFormatError(`JSON recursion exceeds ${recursionLimit}.`);
+    // A repeated or map field adds a JSON container around each message.
+    if (depth > Math.max(0, recursionLimit) * 2 + 2) throw new WireFormatError(`JSON recursion exceeds ${recursionLimit}.`);
     whitespace();
     const character = source[offset];
     if (character === '"') return string();

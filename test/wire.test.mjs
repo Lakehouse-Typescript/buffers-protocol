@@ -8,6 +8,7 @@ import {
   encodeMessage,
   getExtensionValue,
   isInitialized,
+  MAX_MESSAGE_RECURSION,
   parseProto,
   unknownFieldsSymbol,
   WireFormatError,
@@ -17,9 +18,235 @@ import {
   hasField,
 } from "../dist/index.js";
 
+test("preserves leading U+FEFF in string values and map keys", () => {
+  for (const [syntax, label, verify] of [
+    ['syntax = "proto3";', "", true],
+    ['syntax = "proto2";', "optional ", false],
+    ['edition = "2023"; option features.utf8_validation = VERIFY;', "", true],
+    ['edition = "2023"; option features.utf8_validation = NONE;', "", false],
+  ]) {
+    const descriptors = schema(`${syntax} message Text {
+      ${label}string value = 1; repeated string values = 2; map<string, string> labels = 3;
+    }`);
+    const strings = ["\ufeff", "\ufeffhello", "\ufeff\ufeffhello", "hello\ufeffworld", "\ufeff" + "x".repeat(65)];
+    for (const value of strings) {
+      const bytes = encodeMessage(descriptors, "Text", { value, values: strings, labels: { [value]: value } });
+      const decoded = decodeMessage(descriptors, "Text", bytes);
+      assert.equal(decoded.value, value);
+      assert.deepEqual(decoded.values, strings);
+      assert.equal(decoded.labels[value], value);
+    }
+    assert.equal(decodeMessage(descriptors, "Text", Uint8Array.of(0x0a, 4, 0xef, 0xbb, 0xbf, 0x61)).value, "\ufeffa");
+    const invalid = Uint8Array.of(0x0a, 4, 0xef, 0xbb, 0xbf, 0xff);
+    if (verify) assert.throws(() => decodeMessage(descriptors, "Text", invalid), /invalid UTF-8/);
+    else assert.equal(decodeMessage(descriptors, "Text", invalid).value, "\ufeff\ufffd");
+  }
+});
+
+test("bounds initialization and encoding for recursive messages", () => {
+  const descriptors = schema(`
+    syntax = "proto2";
+    message Node {
+      required int32 id = 1;
+      optional Node child = 2;
+      repeated Node children = 3;
+      map<string, Node> named = 4;
+    }
+  `);
+  for (const link of [
+    (node) => { node.child = node; },
+    (node) => { node.children = [node]; },
+    (node) => { node.named = { self: node }; },
+  ]) {
+    const node = { id: 1 };
+    link(node);
+    for (const check of [
+      () => isInitialized(descriptors, "Node", node),
+      () => assertInitialized(descriptors, "Node", node),
+      () => encodeMessage(descriptors, "Node", node),
+      () => encodeMessage(descriptors, "Node", node, { checkRequired: false }),
+    ]) assert.throws(check, (error) => error instanceof WireFormatError && /recursion exceeds 100/.test(error.message));
+    assert.throws(() => isInitialized(descriptors, "Node", node, 5000),
+      (error) => error instanceof WireFormatError && error.message.includes(String(MAX_MESSAGE_RECURSION)));
+  }
+
+  let chain = { id: 1 };
+  for (let i = 0; i < 120; i++) chain = { id: 1, child: chain };
+  assert.throws(() => isInitialized(descriptors, "Node", chain), /recursion exceeds 100/);
+  assert.equal(isInitialized(descriptors, "Node", chain, 120), true);
+  const bytes = encodeMessage(descriptors, "Node", chain, { recursionLimit: 120 });
+  assert.throws(() => decodeMessage(descriptors, "Node", bytes), /recursion exceeds 100/);
+  assert.equal(isInitialized(descriptors, "Node", decodeMessage(descriptors, "Node", bytes, { recursionLimit: 120 }), 120), true);
+  assert.throws(() => encodeMessage(descriptors, "Node", chain, { recursionLimit: 119 }), /recursion exceeds 119/);
+  let maximum = { id: 1 };
+  for (let i = 0; i < MAX_MESSAGE_RECURSION; i++) maximum = { id: 1, child: maximum };
+  const maximumBytes = encodeMessage(descriptors, "Node", maximum, { recursionLimit: 5000, checkRequired: false });
+  const length = [];
+  for (let size = maximumBytes.length; ; size >>>= 7) {
+    length.push((size & 127) | (size > 127 ? 128 : 0));
+    if (size <= 127) break;
+  }
+  const overLimit = Uint8Array.from([0x12, ...length, ...maximumBytes]);
+  assert.throws(() => encodeMessage(descriptors, "Node", { id: 1, child: maximum },
+    { recursionLimit: 5000, checkRequired: false }), (error) => error.message.includes(`recursion exceeds ${MAX_MESSAGE_RECURSION}`));
+  assert.throws(() => decodeMessage(descriptors, "Node", overLimit,
+    { recursionLimit: 5000, checkRequired: false }), (error) => error.message.includes(`recursion exceeds ${MAX_MESSAGE_RECURSION}`));
+
+  const extended = schema(`syntax = "proto2"; message Node { extensions 100 to max; }
+    extend Node { optional Node next = 100; }`);
+  const next = extended.extensions.get("next");
+  let extensionChain = createMessage(extended, "Node");
+  for (let i = 0; i < MAX_MESSAGE_RECURSION; i++) {
+    const parent = createMessage(extended, "Node");
+    parent.$extensions.set(next, extensionChain);
+    extensionChain = parent;
+  }
+  const extensionBytes = encodeMessage(extended, "Node", extensionChain, { recursionLimit: 5000 });
+  assert.equal(isInitialized(extended, "Node", decodeMessage(extended, "Node", extensionBytes,
+    { recursionLimit: 5000 }), 5000), true);
+  for (const recursionLimit of [NaN, Infinity, 1.5]) {
+    assert.throws(() => encodeMessage(descriptors, "Node", chain, { recursionLimit }), /limit must be a safe integer/);
+    assert.throws(() => decodeMessage(descriptors, "Node", bytes, { recursionLimit }), /limit must be a safe integer/);
+    assert.throws(() => isInitialized(descriptors, "Node", chain, recursionLimit), /limit must be a safe integer/);
+  }
+});
+
+test("copies bytes and unknown fields from Buffer inputs and clones", () => {
+  const descriptors = schema(`syntax = "proto3"; message Data { bytes payload = 1; repeated bytes chunks = 2; }`);
+  const input = Buffer.from([0x0a, 2, 1, 2, 0x12, 2, 3, 4, 0x18, 9]);
+  const decoded = decodeMessage(descriptors, "Data", input);
+  input.fill(0);
+  assert.deepEqual(decoded.payload, Uint8Array.of(1, 2));
+  assert.deepEqual(decoded.chunks, [Uint8Array.of(3, 4)]);
+  assert.deepEqual(decoded[unknownFieldsSymbol], [Uint8Array.of(0x18, 9)]);
+
+  const bytes = Buffer.from([5, 6]);
+  const source = { payload: bytes, chunks: [bytes], [unknownFieldsSymbol]: [bytes] };
+  const cloned = cloneMessage(descriptors, "Data", source);
+  bytes.fill(0);
+  assert.deepEqual(cloned.payload, Uint8Array.of(5, 6));
+  assert.deepEqual(cloned.chunks, [Uint8Array.of(5, 6)]);
+  assert.deepEqual(cloned[unknownFieldsSymbol], [Uint8Array.of(5, 6)]);
+});
+
+test("encodes every 64-bit varint boundary and signed value", () => {
+  const descriptors = schema(`syntax = "proto2";
+    message Integers {
+      optional uint64 unsigned = 1;
+      optional int64 signed = 2;
+      optional sint64 zigzag = 3;
+    }`);
+  function varint(value) {
+    let remaining = BigInt.asUintN(64, value);
+    const bytes = [];
+    while (remaining > 127n) {
+      bytes.push(Number(remaining & 127n) | 128);
+      remaining >>= 7n;
+    }
+    bytes.push(Number(remaining));
+    return bytes;
+  }
+  const values = [0n, 1n, (1n << 64n) - 1n];
+  for (let bit = 1n; bit < 64n; bit++) values.push((1n << bit) - 1n, 1n << bit);
+  let state = 0x9e3779b97f4a7c15n;
+  for (let index = 0; index < 10_000; index++) {
+    state = BigInt.asUintN(64, state ^ (state << 13n));
+    state ^= state >> 7n;
+    state = BigInt.asUintN(64, state ^ (state << 17n));
+    values.push(state);
+  }
+  for (const unsigned of values) {
+    const signed = BigInt.asIntN(64, unsigned);
+    const zigzag = signed;
+    const expected = Uint8Array.from([
+      8, ...varint(unsigned), 16, ...varint(signed), 24, ...varint((signed << 1n) ^ (signed >> 63n)),
+    ]);
+    const encoded = encodeMessage(descriptors, "Integers", { unsigned, signed, zigzag });
+    assert.deepEqual(encoded, expected);
+    const decoded = decodeMessage(descriptors, "Integers", encoded);
+    assert.equal(decoded.unsigned, unsigned);
+    assert.equal(decoded.signed, signed);
+    assert.equal(decoded.zigzag, zigzag);
+  }
+});
+
+test("creates independent mutable defaults for each decoded message", () => {
+  const descriptors = schema(`syntax = "proto3";
+    message Defaults {
+      bytes payload = 1;
+      repeated string labels = 2;
+      map<string, int32> scores = 3;
+    }`);
+  const first = decodeMessage(descriptors, "Defaults", new Uint8Array(), { omitEmptyExtensions: false });
+  const second = decodeMessage(descriptors, "Defaults", new Uint8Array(), { omitEmptyExtensions: false });
+  assert.notEqual(first.payload, second.payload);
+  assert.notEqual(first.labels, second.labels);
+  assert.notEqual(first.scores, second.scores);
+  assert.notEqual(first.$extensions, second.$extensions);
+  first.labels.push("first");
+  first.scores.first = 1;
+  assert.deepEqual(second.labels, []);
+  assert.equal(second.scores.first, undefined);
+});
+
 function schema(source, name = "wire.proto") {
   return compileProtoFiles([parseProto(source, name)]);
 }
+
+test("keeps encoded bytes independent across nested and failed writes", () => {
+  const descriptors = schema(
+    'syntax = "proto3"; message Entry { string label = 1; bytes body = 2; repeated int32 values = 3; }',
+  );
+  const nestedValue = { label: "nested", body: Uint8Array.of(1, 2, 3), values: [1, 2, 3] };
+  let nestedBytes;
+  const outer = encodeMessage(descriptors, "Entry", {
+    label: "outer",
+    get body() {
+      nestedBytes = encodeMessage(descriptors, "Entry", nestedValue);
+      return Uint8Array.of(4, 5, 6);
+    },
+    values: [4, 5, 6],
+  });
+  const savedOuter = outer.slice();
+  const savedNested = nestedBytes.slice();
+  assert.throws(() => encodeMessage(descriptors, "Entry", { label: "partial", body: "invalid" }));
+  for (const size of [1, 128, 4096, 5000, 1]) {
+    const body = new Uint8Array(size).fill(7);
+    const encoded = encodeMessage(descriptors, "Entry", { label: "later", body, values: [7] });
+    assert.deepEqual(decodeMessage(descriptors, "Entry", encoded).body, body);
+  }
+  assert.deepEqual(outer, savedOuter);
+  assert.deepEqual(nestedBytes, savedNested);
+  assert.equal(decodeMessage(descriptors, "Entry", outer).label, "outer");
+  assert.equal(decodeMessage(descriptors, "Entry", nestedBytes).label, nestedValue.label);
+});
+
+test("decodes the largest legal field number", () => {
+  const descriptors = schema('syntax = "proto3"; message Wide { int32 value = 536870911; }');
+  const bytes = encodeMessage(descriptors, "Wide", { value: 1 });
+  assert.equal(Buffer.from(bytes).toString("hex"), "f8ffffff0f01");
+  assert.equal(decodeMessage(descriptors, "Wide", bytes).value, 1);
+});
+
+test("round-trips short strings and wide varints across buffer growth", () => {
+  const descriptors = schema(
+    'syntax = "proto3"; message Values {' +
+    'string text = 1; uint64 number = 2; fixed32 fixed = 3;' +
+    'double precise = 4; repeated string labels = 5; }',
+  );
+  const numbers = [
+    0n, 127n, 128n, (1n << 49n) - 1n, 1n << 49n,
+    (1n << 56n) - 1n, 1n << 56n, (1n << 64n) - 1n,
+  ];
+  for (const text of ["", "a".repeat(64), "a".repeat(65), "é😀", "x".repeat(300)]) {
+    for (const number of numbers) {
+      const value = { text, number, fixed: 0xdeadbeef, precise: -1.25, labels: ["a\0b", "😀"] };
+      const decoded = decodeMessage(descriptors, "Values", encodeMessage(descriptors, "Values", value));
+      for (const [key, expected] of Object.entries(value)) assert.deepEqual(decoded[key], expected);
+    }
+  }
+  assert.throws(() => encodeMessage(descriptors, "Values", { text: "\ud800" }), /unpaired UTF-16 surrogate/);
+});
 
 test("encodes and decodes scalar protobuf wire types and BigInt values", () => {
   const descriptors = schema(`
@@ -546,6 +773,19 @@ test("preserves negative zero in implicit float and double fields", () => {
   assert.ok(Object.is(decoded.approximate, -0));
   assert.ok(Object.is(decoded.precise, -0));
   assert.deepEqual(encodeMessage(descriptors, "Values", decoded), bytes);
+});
+
+test("keeps message fields absent under an editions implicit scalar default", () => {
+  const descriptors = schema(`edition = "2023";
+    option features.field_presence = IMPLICIT;
+    message Child { string value = 1; }
+    message Parent { Child child = 1; string label = 2; }
+  `);
+  const empty = createMessage(descriptors, "Parent");
+  assert.equal(descriptors.messages.get("Parent").fieldsByName.get("child").presence, "explicit");
+  assert.deepEqual(encodeMessage(descriptors, "Parent", empty), new Uint8Array());
+  assert.equal(decodeMessage(descriptors, "Parent", new Uint8Array()).child, undefined);
+  assert.deepEqual(encodeMessage(descriptors, "Parent", { child: {} }), Uint8Array.of(0x0a, 0));
 });
 
 test("clones nested messages, maps, repeated values, oneofs, and unknown bytes", () => {

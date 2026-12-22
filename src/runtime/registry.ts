@@ -48,6 +48,10 @@ export class SchemaRegistry implements SchemaDescriptor {
   getExtension(extendee: string, fieldNumber: number): ExtensionDescriptor | undefined {
     return this.extensionsByNumber.get(extensionNumberKey(normalizeTypeName(extendee), fieldNumber));
   }
+
+  get hasExtensions(): boolean {
+    return this.extensionsByNumber.size !== 0;
+  }
 }
 
 export const defaultRegistry = new SchemaRegistry();

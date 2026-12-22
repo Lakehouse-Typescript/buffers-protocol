@@ -150,6 +150,7 @@ export interface ProtoExtend {
   readonly kind: "extend";
   readonly extendee: string;
   readonly fields: readonly ProtoField[];
+  readonly groups?: readonly ProtoMessage[];
   readonly span: SourceSpan;
 }
 
@@ -231,6 +232,7 @@ export interface EnumDescriptor {
 export interface MessageDescriptor {
   readonly fullName: string;
   readonly fields: readonly FieldDescriptor[];
+  readonly reservedNames?: readonly string[];
   readonly fieldsByName: ReadonlyMap<string, FieldDescriptor>;
   readonly fieldsByPropertyName: ReadonlyMap<string, FieldDescriptor>;
   readonly fieldsByNumber: ReadonlyMap<number, FieldDescriptor>;

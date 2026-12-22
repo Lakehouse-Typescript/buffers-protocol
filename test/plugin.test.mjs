@@ -15,9 +15,24 @@ import {
   encodeVarintField,
   getInt32,
   getRepeatedBytes,
+  getRepeatedStrings,
   getString,
   parseWireFields,
 } from "../dist/plugin/wire.js";
+
+test("preserves leading U+FEFF in plugin strings", () => {
+  const values = ["\ufeff", "\ufeffhello", "\ufeff\ufeffhello", "hello\ufeffworld"];
+  const fields = parseWireFields(concatenate(values.map((value) => encodeStringField(1, value))));
+  assert.equal(getString(fields, 1), values.at(-1));
+  assert.deepEqual(getRepeatedStrings(fields, 1), values);
+  for (const value of values) {
+    const single = parseWireFields(encodeStringField(1, value));
+    assert.equal(getString(single, 1), value);
+  }
+  const invalid = parseWireFields(Uint8Array.of(0x0a, 4, 0xef, 0xbb, 0xbf, 0xff));
+  assert.throws(() => getString(invalid, 1), /invalid UTF-8/);
+  assert.throws(() => getRepeatedStrings(invalid, 1), /invalid UTF-8/);
+});
 
 function concatenate(parts) {
   const output = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
@@ -232,7 +247,7 @@ test("preserves serialized custom option bytes through plugin generation", () =>
 
   const generated = responseFile(processCodeGeneratorRequest(request(fileDescriptor, "custom-option.proto")));
   assert.match(generated.content, /"\$protobuf_options_wire"/);
-  assert.match(generated.content, /"rawOptionsBytes": new Uint8Array\(/);
+  assert.match(generated.content, /"rawOptionsBytes": new globalThis\.Uint8Array\(/);
 
   const emptyOptionsFile = fileDescriptorToProto({
     name: "empty-options.proto",
@@ -336,7 +351,7 @@ test("filters source-retained custom options from protoc runtime descriptors", (
     encodeMessageField(50_003, [encodeStringField(2, "nested_public")]),
   ])).join(", ");
   const sourceOptionBytes = Array.from(encodeStringField(50_001, "secret")).join(", ");
-  assert.ok(defaultGenerated.includes('"rawOptionsBytes": new Uint8Array([' + runtimeOptionBytes + '])'));
+  assert.ok(defaultGenerated.includes('"rawOptionsBytes": new globalThis.Uint8Array([' + runtimeOptionBytes + '])'));
   assert.equal(defaultGenerated.includes(sourceOptionBytes), false);
   assert.equal(defaultGenerated.includes("nested_secret"), false);
 
@@ -349,7 +364,7 @@ test("filters source-retained custom options from protoc runtime descriptors", (
       encodeStringField(2, "nested_public"),
     ]),
   ])).join(", ");
-  assert.ok(sourceGenerated.includes('"rawOptionsBytes": new Uint8Array([' + completeOptionBytes + '])'));
+  assert.ok(sourceGenerated.includes('"rawOptionsBytes": new globalThis.Uint8Array([' + completeOptionBytes + '])'));
 });
 
 test("preserves enum, enum value, and oneof options in generated descriptors", () => {
@@ -414,6 +429,11 @@ test("implements CodeGeneratorRequest and returns generated TypeScript files", (
   const generated = responseFile(response);
   assert.equal(generated.name, "api_gen.ts");
   assert.match(generated.content, /export interface Greeting/);
+  const fast = responseFile(processCodeGeneratorRequest(request(fileDescriptor, "api.proto", "fast_binary=true")));
+  assert.match(fast.content, /new \$\$protobuf_runtime\.BinaryReader/);
+  assert.match(generated.content, /new \$\$protobuf_runtime\.BinaryReader/);
+  const standard = responseFile(processCodeGeneratorRequest(request(fileDescriptor, "api.proto", "fast_binary=false")));
+  assert.doesNotMatch(standard.content, /new \$\$protobuf_runtime\.BinaryReader/);
   assert.match(generated.content, /displayName": string/);
 });
 
@@ -631,6 +651,8 @@ test("reports schema and parameter errors in the protocol response", () => {
 
   const invalidSourceOption = parseWireFields(processCodeGeneratorRequest(request(fileDescriptor, "api.proto", "include_source_options=maybe")));
   assert.match(getString(invalidSourceOption, 1), /must be true or false/);
+  const invalidBinaryOption = parseWireFields(processCodeGeneratorRequest(request(fileDescriptor, "api.proto", "fast_binary=maybe")));
+  assert.match(getString(invalidBinaryOption, 1), /must be true or false/);
   const invalidSuffix = parseWireFields(processCodeGeneratorRequest(request(fileDescriptor, "api.proto", "suffix=folder/out.ts")));
   assert.match(getString(invalidSuffix, 1), /file suffix/);
 });

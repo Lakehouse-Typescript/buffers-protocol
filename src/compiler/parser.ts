@@ -1,5 +1,6 @@
 import { ProtoDiagnostic, spanFrom, type DiagnosticCode } from "./diagnostic.js";
 import { isIntegerToken, parseIntegerToken, tokenizeProto, type Token } from "./lexer.js";
+import { featureValuesByName } from "../feature-set.js";
 import type {
   ExtensionDeclaration,
   ExtensionRange,
@@ -70,7 +71,7 @@ export class ProtoParser {
         this.expectText(";");
       } else if (this.isText("option")) {
         sawTopLevelStatement = true;
-        options.push(this.parseOptionStatement());
+        options.push(...this.parseOptionStatement());
       } else {
         if (!sawTopLevelStatement) fileStartsWithDeclaration = true;
         sawTopLevelStatement = true;
@@ -159,7 +160,7 @@ export class ProtoParser {
       } else if (this.isText("enum")) {
         enums.push(this.parseEnum(nestedVisibility?.value, nestedVisibility?.token));
       } else if (this.isText("option")) {
-        options.push(this.parseOptionStatement());
+        options.push(...this.parseOptionStatement());
       } else if (this.isText("oneof")) {
         const oneof = this.parseOneof();
         oneofs.push(oneof);
@@ -206,7 +207,7 @@ export class ProtoParser {
     while (!this.isText("}") && !this.atEnd()) {
       if (this.matchText(";")) continue;
       if (this.isText("option")) {
-        options.push(this.parseOptionStatement());
+        options.push(...this.parseOptionStatement());
         continue;
       }
       const field = this.parseField("optional", name);
@@ -294,7 +295,7 @@ export class ProtoParser {
       const nestedVisibility = this.parseVisibilityModifier();
       if (this.isText("message")) messages.push(this.parseMessage(nestedVisibility?.value, nestedVisibility?.token));
       else if (this.isText("enum")) enums.push(this.parseEnum(nestedVisibility?.value, nestedVisibility?.token));
-      else if (this.isText("option")) messageOptions.push(this.parseOptionStatement());
+      else if (this.isText("option")) messageOptions.push(...this.parseOptionStatement());
       else if (this.isText("oneof")) {
         const oneof = this.parseOneof();
         oneofs.push(oneof);
@@ -326,7 +327,7 @@ export class ProtoParser {
       options: messageOptions,
       span: spanFromTokens(start, end),
     };
-    const fieldName = name[0]!.toLowerCase() + name.slice(1);
+    const fieldName = name.toLowerCase();
     const field: ProtoField = {
       kind: "field",
       name: fieldName,
@@ -346,7 +347,7 @@ export class ProtoParser {
     const options = [this.parseInlineOption()];
     while (this.matchText(",")) options.push(this.parseInlineOption());
     this.expectText("]");
-    return options;
+    return options.flatMap(expandFeatureOption);
   }
 
   private parseInlineOption(): ProtoOption {
@@ -371,7 +372,7 @@ export class ProtoParser {
     };
   }
 
-  private parseOptionStatement(): ProtoOption {
+  private parseOptionStatement(): ProtoOption[] {
     const start = this.expectText("option");
     const name = this.parseOptionName();
     this.expectText("=");
@@ -384,14 +385,14 @@ export class ProtoParser {
     const stringValueBytes = name === "default" && typeof value === "string"
       ? this.stringLiteralBytes(valueStart, valueEnd)
       : undefined;
-    return {
+    return expandFeatureOption({
       name,
       value,
       span: spanFromTokens(start, end),
       ...(numericValueKind === undefined ? {} : { numericValueKind }),
       ...(numericValueSign === undefined ? {} : { numericValueSign }),
       ...(stringValueBytes === undefined ? {} : { stringValueBytes }),
-    };
+    });
   }
 
   private stringLiteralBytes(startIndex: number, endIndex: number): Uint8Array {
@@ -497,7 +498,8 @@ export class ProtoParser {
       if (this.matchText(",") || this.matchText(";")) continue;
       let name: string;
       if (this.matchText("[")) {
-        const extension = this.parseQualifiedName(true);
+        let extension = this.parseQualifiedName(true);
+        if (this.matchText("/")) extension += `/${this.parseQualifiedName(true)}`;
         this.expectText("]");
         name = `[${extension}]`;
       } else {
@@ -524,7 +526,7 @@ export class ProtoParser {
     while (!this.isText("}") && !this.atEnd()) {
       if (this.matchText(";")) continue;
       if (this.isText("option")) {
-        options.push(this.parseOptionStatement());
+        options.push(...this.parseOptionStatement());
       } else if (this.isText("reserved")) {
         const parsed = this.parseReserved(true);
         reservedRanges.push(...parsed.ranges);
@@ -593,7 +595,7 @@ export class ProtoParser {
     const options = this.parseFieldOptions();
     let verification: ExtensionRange["verification"] = "unverified";
     const declarations: ExtensionDeclaration[] = [];
-    const featureOptions: ProtoOption[] = [];
+    const rangeOptions: ProtoOption[] = [];
     for (const option of options) {
       if (option.name === "verification") {
         const value = identifierConstant(option.value);
@@ -602,15 +604,15 @@ export class ProtoParser {
         else this.fail("invalid-option", "Extension range verification must be DECLARATION or UNVERIFIED.");
       } else if (option.name === "declaration") {
         declarations.push(this.parseExtensionDeclaration(option.value, option.span));
-      } else if (option.name.startsWith("features.")) {
-        featureOptions.push(option);
+      } else if (option.name === "features" || option.name.startsWith("features.") || option.name.startsWith("(")) {
+        rangeOptions.push(option);
       } else {
         this.fail("invalid-option", `Unsupported extension range option ${JSON.stringify(option.name)}.`);
       }
     }
     const end = this.expectText(";");
     const span = spanFromTokens(start, end);
-    return ranges.map((range) => ({ ...range, verification, declarations, options: featureOptions, span }));
+    return ranges.map((range) => ({ ...range, verification, declarations, options: rangeOptions, span }));
   }
 
   private finalizeExtensionRanges(
@@ -657,14 +659,16 @@ export class ProtoParser {
     const start = this.expectText("extend");
     const extendee = this.parseTypeName();
     const fields: ProtoField[] = [];
+    const groups: ProtoMessage[] = [];
     this.expectText("{");
     while (!this.isText("}") && !this.atEnd()) {
       if (this.matchText(";")) continue;
       const parsed = this.parseFieldOrGroup();
       fields.push(parsed.field);
+      if (parsed.group !== undefined) groups.push(parsed.group);
     }
     const end = this.expectText("}");
-    return { kind: "extend", extendee, fields, span: spanFromTokens(start, end) };
+    return { kind: "extend", extendee, fields, ...(groups.length === 0 ? {} : { groups }), span: spanFromTokens(start, end) };
   }
 
   private parseService(): ProtoService {
@@ -676,7 +680,7 @@ export class ProtoParser {
     while (!this.isText("}") && !this.atEnd()) {
       if (this.matchText(";")) continue;
       if (this.isText("option")) {
-        options.push(this.parseOptionStatement());
+        options.push(...this.parseOptionStatement());
       } else if (this.isText("rpc")) {
         methods.push(this.parseMethod());
       } else {
@@ -707,7 +711,7 @@ export class ProtoParser {
       this.expectText("{");
       while (!this.isText("}") && !this.atEnd()) {
         if (this.matchText(";")) continue;
-        options.push(this.parseOptionStatement());
+        options.push(...this.parseOptionStatement());
       }
       end = this.expectText("}");
     }
@@ -868,7 +872,26 @@ function numberRangeValue(range: ParsedNumberRange): NumberRange {
 }
 
 function isProtoAggregate(value: ProtoConstant): value is ProtoAggregate {
-  return typeof value === "object" && value !== null && "entries" in value;
+  return typeof value === "object" && value !== null && "entries" in value && Array.isArray(value.entries);
+}
+
+function expandFeatureOption(option: ProtoOption): ProtoOption[] {
+  if (option.name !== "features" || !isProtoAggregate(option.value) || option.value.entries.length === 0) return [option];
+  const result: ProtoOption[] = [];
+  const add = (name: string, value: ProtoConstant): void => {
+    if (name.startsWith("(") && isProtoAggregate(value) && value.entries.length > 0) {
+      for (const entry of value.entries) add(`${name}.${entry.name}`, entry.value);
+      return;
+    }
+    const enumName = typeof value === "bigint" ? featureValuesByName.get(name)?.get(Number(value)) : undefined;
+    result.push({ name: `features.${name}`, value: enumName === undefined ? value : { identifier: enumName }, span: option.span });
+  };
+  for (const entry of option.value.entries) {
+    const name = entry.name.startsWith("[") && entry.name.endsWith("]")
+      ? `(${entry.name.slice(1, -1)})` : entry.name;
+    add(name, entry.value);
+  }
+  return result;
 }
 
 function stringConstant(value: ProtoConstant | undefined): string | undefined {

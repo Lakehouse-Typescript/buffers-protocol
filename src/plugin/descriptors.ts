@@ -1,3 +1,4 @@
+import { featureNames, featureValues } from "../feature-set.js";
 import type {
   ExtensionDeclaration,
   ExtensionRange,
@@ -39,24 +40,6 @@ const scalarNames = new Map<number, string>([
   [1, "double"], [2, "float"], [3, "int64"], [4, "uint64"], [5, "int32"],
   [6, "fixed64"], [7, "fixed32"], [8, "bool"], [9, "string"], [12, "bytes"],
   [13, "uint32"], [15, "sfixed32"], [16, "sfixed64"], [17, "sint32"], [18, "sint64"],
-]);
-
-const featureValues = new Map<number, ReadonlyMap<number, string>>([
-  [1, new Map([[1, "EXPLICIT"], [2, "IMPLICIT"], [3, "LEGACY_REQUIRED"]])],
-  [2, new Map([[1, "OPEN"], [2, "CLOSED"]])],
-  [3, new Map([[1, "PACKED"], [2, "EXPANDED"]])],
-  [4, new Map([[2, "VERIFY"], [3, "NONE"]])],
-  [5, new Map([[1, "LENGTH_PREFIXED"], [2, "DELIMITED"]])],
-  [6, new Map([[1, "ALLOW"], [2, "LEGACY_BEST_EFFORT"]])],
-  [7, new Map([[1, "STYLE2024"], [2, "STYLE_LEGACY"], [3, "STYLE2026"]])],
-  [8, new Map([[1, "EXPORT_ALL"], [2, "EXPORT_TOP_LEVEL"], [3, "LOCAL_ALL"], [4, "STRICT"]])],
-  [9, new Map([[1, "LEGACY_NO_EXPLICIT_LIMITS"], [2, "PROTO_LIMITS2026"]])],
-]);
-
-const featureNames = new Map<number, string>([
-  [1, "field_presence"], [2, "enum_type"], [3, "repeated_field_encoding"],
-  [4, "utf8_validation"], [5, "message_encoding"], [6, "json_format"],
-  [7, "enforce_naming_style"], [8, "default_symbol_visibility"], [9, "enforce_proto_limits"],
 ]);
 
 interface SourceInfoLocation {
@@ -102,7 +85,9 @@ export function fileDescriptorToProto(input: DescriptorProtoInput): ProtoFile {
   for (const message of rawMessages) collectRawMapEntries(message, mapEntries);
   const declarations: ProtoFile["declarations"][number][] = [];
   const fileOptions = decodeOptions(getBytes(root, 8), "file", name, sourceInfo, [8]);
-  for (const message of rawMessages) declarations.push(toProtoMessage(message, syntax, name, mapEntries, sourceInfo));
+  const messages = rawMessages.map((message) => toProtoMessage(message, syntax, name, mapEntries, sourceInfo));
+  const messagesByName = new Map(rawMessages.map((message, index) => [message.fullName, messages[index]!]));
+  declarations.push(...messages);
   const topEnums = getRepeatedBytes(root, 5);
   for (let index = 0; index < topEnums.length; index++) {
     declarations.push(parseEnumDescriptor(topEnums[index]!, name, sourceInfo, [5, index]));
@@ -114,8 +99,9 @@ export function fileDescriptorToProto(input: DescriptorProtoInput): ProtoFile {
   const topExtensions = getRepeatedBytes(root, 7);
   for (let index = 0; index < topExtensions.length; index++) {
     const path = [7, index];
-    const extension = parseField(topExtensions[index]!, syntax, name, undefined, mapEntries, sourceInfo, path);
-    const extendee = readString(parseWireFields(topExtensions[index]!), 2);
+    const fields = parseWireFields(topExtensions[index]!);
+    const extension = withGroup(parseField(fields, syntax, name, undefined, mapEntries, sourceInfo, path), fields, messagesByName);
+    const extendee = readString(fields, 2);
     declarations.push({ kind: "extend", extendee, fields: [extension], span: sourceSpan(name, sourceInfo, path) });
   }
 
@@ -256,14 +242,7 @@ function toProtoMessage(
     const oneofIndex = getInt32(raw, 9);
     const oneof = oneofIndex === undefined || syntheticOneofs.has(oneofIndex) ? undefined : realOneofNameByIndex.get(oneofIndex);
     const field = parseField(raw, syntax, source, oneof, mapEntries, sourceInfo, [...message.path, 2, index]);
-    const type = getInt32(raw, 5);
-    if (type === 10) {
-      const groupType = normalizeType(readString(raw, 6));
-      const nestedGroup = nestedProtoByName.get(groupType);
-      if (nestedGroup === undefined) throw new PluginWireError(`Group field ${field.name} references missing group ${groupType}.`);
-      return { ...field, group: nestedGroup };
-    }
-    return field;
+    return withGroup(field, raw, nestedProtoByName);
   });
   const oneofs: ProtoOneof[] = realOneofNames.map(({ name, index }) => {
     const oneofFields = fields.filter((field) => field.oneof === name);
@@ -281,7 +260,7 @@ function toProtoMessage(
     return {
       kind: "extend" as const,
       extendee: readString(fields, 2),
-      fields: [parseField(bytes, syntax, source, undefined, mapEntries, sourceInfo, path)],
+      fields: [withGroup(parseField(fields, syntax, source, undefined, mapEntries, sourceInfo, path), fields, nestedProtoByName)],
       span: sourceSpan(source, sourceInfo, path),
     };
   });
@@ -300,6 +279,14 @@ function toProtoMessage(
     options: message.options,
     span: message.span,
   };
+}
+
+function withGroup(field: ProtoField, fields: readonly WireField[], messages: ReadonlyMap<string, ProtoMessage>): ProtoField {
+  if (getInt32(fields, 5) !== 10) return field;
+  const groupType = normalizeType(readString(fields, 6));
+  const group = messages.get(groupType);
+  if (group === undefined) throw new PluginWireError(`Group field ${field.name} references missing group ${groupType}.`);
+  return { ...field, group };
 }
 
 function parseField(
@@ -640,4 +627,3 @@ function option(
 ): ProtoOption {
   return { name, value, span: sourceSpan(source, sourceInfo, path) };
 }
-

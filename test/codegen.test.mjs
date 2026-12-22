@@ -2,9 +2,41 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { compileProtoFiles, generateTypeScript, generateTypeScriptFile, parseProto } from "../dist/index.js";
+
+test("shares generated field descriptors across their indexes", async () => {
+  const schema = compileProtoFiles([parseProto(`syntax = "proto3";
+    message Sample { string title = 1; oneof choice { int32 count = 2; string name = 3; } }
+  `, "descriptor.proto")]);
+  const directory = await mkdtemp(join(process.cwd(), ".generated-descriptor-"));
+  try {
+    for (const fastBinary of [true, false]) {
+      const { content } = generateTypeScript(schema, {
+        runtimeModule: fileURLToPath(new URL("../dist/runtime/index.js", import.meta.url)),
+        schemaModule: fileURLToPath(new URL("../dist/index.js", import.meta.url)),
+        fastBinary,
+      })[0];
+      const javascript = ts.transpileModule(content, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+      }).outputText;
+      const path = join(directory, `descriptor-${fastBinary}.js`);
+      await writeFile(path, javascript);
+      const generated = await import(pathToFileURL(path).href);
+      const message = generated.protobufFileDescriptor.messages.get("Sample");
+      for (const field of message.fields) {
+        assert.equal(message.fieldsByName.get(field.name), field);
+        assert.equal(message.fieldsByPropertyName.get(field.propertyName), field);
+        assert.equal(message.fieldsByNumber.get(field.number), field);
+      }
+      assert.equal(message.oneofs.get("choice")[0], message.fields[1]);
+      assert.equal(message.oneofs.get("choice")[1], message.fields[2]);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("emits locale-independent source ordering", () => {
   const schema = compileProtoFiles([
@@ -323,6 +355,52 @@ test("allocates collision-free internal names for valid protobuf identifiers", a
       noEmit: true,
     });
     assert.deepEqual(ts.getPreEmitDiagnostics(program).map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")), []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("preserves built-in names in generated codecs and service types", async () => {
+  const names = ["Object", "Array", "Number", "BigInt", "Reflect", "Uint8Array", "Map", "Partial", "Pick",
+    "Promise", "AsyncIterable", "String", "Set", "Symbol", "globalThis"];
+  const descriptors = compileProtoFiles([
+    parseProto(`syntax = "proto3"; package builtins;
+      ${names.map((name) => `message ${name} { bytes payload = 1; int64 id = 2; repeated int32 values = 3; }`).join("\n")}
+      service Streamer { rpc Both (stream Object) returns (stream Array); rpc Unary (Map) returns (Promise); }
+    `, "builtins.proto"),
+    parseProto(`syntax = "proto2"; package legacybuiltins;
+      message Pick { required int32 value = 1; } message Partial {}
+      enum globalThis { NONE = 0; SOME = 1; }
+    `, "legacybuiltins.proto"),
+  ]);
+  const outputs = generateTypeScript(descriptors, { fastBinary: true });
+  const directory = await mkdtemp(join(process.cwd(), ".generated-builtins-"));
+  try {
+    const paths = [];
+    for (const output of outputs) {
+      const path = join(directory, output.name);
+      await writeFile(path, output.content);
+      paths.push(path);
+    }
+    const program = ts.createProgram(paths, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext, strict: true, skipLibCheck: true, noEmit: true });
+    assert.deepEqual(ts.getPreEmitDiagnostics(program).map((item) => ts.flattenDiagnosticMessageText(item.messageText, "\n")), []);
+    for (const [index, output] of outputs.entries()) {
+      const javascript = ts.transpileModule(output.content, { compilerOptions: {
+        target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,
+      } }).outputText;
+      await writeFile(paths[index].replace(/\.ts$/, ".js"), javascript);
+    }
+    const generated = await import(pathToFileURL(join(directory, "builtins_pb.js")).href);
+    const legacy = await import(pathToFileURL(join(directory, "legacybuiltins_pb.js")).href);
+    assert.equal(legacy.globalThis.SOME, 1);
+    for (const name of names) {
+      const value = { payload: Uint8Array.of(1, 2), id: 3n, values: [4, 5] };
+      const decoded = generated[name].decode(generated[name].encode(value));
+      assert.deepEqual(decoded.payload, value.payload);
+      assert.equal(decoded.id, value.id);
+      assert.deepEqual(decoded.values, value.values);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

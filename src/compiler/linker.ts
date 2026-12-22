@@ -37,6 +37,12 @@ const maxMessageSetExtensionNumber = 2_147_483_646;
 const firstForbiddenFieldNumber = 19_000;
 const lastForbiddenFieldNumber = 19_999;
 
+const descriptorOptionMessages = new Set([
+  "google.protobuf.FileOptions", "google.protobuf.MessageOptions", "google.protobuf.FieldOptions",
+  "google.protobuf.OneofOptions", "google.protobuf.EnumOptions", "google.protobuf.EnumValueOptions",
+  "google.protobuf.ServiceOptions", "google.protobuf.MethodOptions", "google.protobuf.ExtensionRangeOptions",
+]);
+
 interface SymbolEntry {
   readonly kind: "message" | "enum" | "service";
   readonly fullName: string;
@@ -193,12 +199,17 @@ function collectFileSymbols(
       const message = declaration as ProtoMessage;
       for (const nested of message.messages) add(nested, "message", fullName);
       for (const nested of message.enums) add(nested, "enum", fullName);
+      for (const extension of message.extends) {
+        for (const group of extension.groups ?? []) add(group, "message", fullName);
+      }
     }
   };
 
   for (const declaration of file.declarations) {
     if (declaration.kind === "message" || declaration.kind === "enum" || declaration.kind === "service") {
       add(declaration, declaration.kind, packageName);
+    } else if (declaration.kind === "extend") {
+      for (const group of declaration.groups ?? []) add(group, "message", packageName);
     }
   }
 }
@@ -341,7 +352,8 @@ function validateMessage(
       const isPackable = field.mapKeyType === undefined
         && field.label === "repeated"
         && (packableTypes.has(field.type as ScalarType) || resolved?.kind === "enum");
-      if (!isPackable) {
+      // protoc accepts packed=false on any field.
+      if (packedOption.value === true && !isPackable) {
         diagnostics.push(issue(entry.file, "invalid-option", "The packed option can only be specified for repeated primitive or enum fields.", packedOption.span.start));
       }
     }
@@ -545,6 +557,7 @@ function describeMessage(
   return {
     fullName: entry.fullName,
     fields,
+    ...(message.reservedNames.length === 0 ? {} : { reservedNames: message.reservedNames }),
     fieldsByName,
     fieldsByPropertyName,
     fieldsByNumber,
@@ -626,7 +639,7 @@ function describeField(
     : utf8ValidationFeature === "NONE" ? "none" as const : "verify" as const;
   const isMessage = typeof type !== "string" && "message" in type;
   const messageEncoding = isMessage
-    ? field.group !== undefined || messageEncodingFeature === "DELIMITED"
+    ? field.mapKeyType === undefined && (field.group !== undefined || messageEncodingFeature === "DELIMITED")
       ? "delimited" as const
       : "length-delimited" as const
     : undefined;
@@ -720,8 +733,8 @@ function resolvePresence(
   }
   const feature = getFeatureValue(file, field, "field_presence");
   if (feature === "LEGACY_REQUIRED") return "required";
-  if (feature === "IMPLICIT") return "implicit";
   if (typeof type !== "string" && "message" in type) return "explicit";
+  if (feature === "IMPLICIT") return "implicit";
   return "explicit";
 }
 
@@ -765,7 +778,16 @@ function validateFeatureOptionScopes(
     "repeated_field_encoding": ["PACKED", "EXPANDED"],
     "utf8_validation": ["VERIFY", "NONE"],
   };
+  const seenFeatures = new Set<string>();
   for (const option of options) {
+    if (option.name === "features") {
+      if (file.syntax !== "editions") {
+        diagnostics.push(issue(file, "invalid-option", "Features are only valid under Editions.", option.span.start));
+      } else if (typeof option.value !== "object" || option.value === null || !("entries" in option.value) || !Array.isArray(option.value.entries)) {
+        diagnostics.push(issue(file, "invalid-option", "Features must be specified as an aggregate or individual fields.", option.span.start));
+      }
+      continue;
+    }
     if (!option.name.startsWith("features.")) continue;
     const feature = option.name.slice("features.".length);
     if (file.syntax !== "editions") {
@@ -785,6 +807,10 @@ function validateFeatureOptionScopes(
       }
       continue;
     }
+    if (seenFeatures.has(feature)) {
+      diagnostics.push(issue(file, "invalid-option", `Feature ${feature} was specified more than once.`, option.span.start));
+    }
+    seenFeatures.add(feature);
     if (!allowed.includes(scope)) {
       diagnostics.push(issue(file, "invalid-option", `Feature ${feature} is not available on ${scope} declarations.`, option.span.start ?? location));
     }
@@ -1003,13 +1029,12 @@ function validateFieldDefaults(
   }
 
   for (const option of defaults) {
-    const implicitPresence = file.syntax === "editions"
+    const implicitPresence = file.syntax === "editions" && field.oneof === undefined
       && getFeatureValue(file, field, "field_presence") === "IMPLICIT";
     if ((file.syntax !== "proto2" && file.syntax !== "editions")
       || implicitPresence
       || field.label === "repeated"
-      || field.mapKeyType !== undefined
-      || field.oneof !== undefined) {
+      || field.mapKeyType !== undefined) {
       diagnostics.push(issue(file, "invalid-option", `Field ${field.name} cannot declare a default value in this context.`, option.span.start));
       continue;
     }
@@ -1264,10 +1289,10 @@ function validateExtensions(
   extensionNumbers: Map<string, string>,
 ): void {
   const check = (extension: ProtoDeclaration & { kind: "extend" }, scope: string): void => {
-    if (file.syntax === "proto3") {
-      diagnostics.push(issue(file, "invalid-declaration", "Extension declarations are available in Proto2 syntax and Editions.", extension.span.start));
-    }
     const target = resolveSymbol(extension.extendee, scope, file, symbols);
+    if (file.syntax === "proto3" && (target === undefined || !descriptorOptionMessages.has(target.fullName))) {
+      diagnostics.push(issue(file, "invalid-declaration", "Proto3 extensions may only define custom options.", extension.span.start));
+    }
     if (target === undefined || target.kind !== "message") {
       diagnostics.push(issue(file, "unresolved-type", `Unknown extension target ${JSON.stringify(extension.extendee)}.`, extension.span.start));
       return;
@@ -1279,6 +1304,9 @@ function validateExtensions(
     const lexicalOptions = messageScopeOptions(scope, symbols);
     const usedNumbers = new Set<number>();
     for (const field of extension.fields) {
+      if (field.group !== undefined && file.syntax !== "proto2") {
+        diagnostics.push(issue(file, "invalid-declaration", "Groups are only available in Proto2.", field.span.start));
+      }
       validateFeatureOptionScopes(field.options, "field", file, field.span.start, diagnostics);
       validateJsonNameOption(field, file, diagnostics);
       const extensionRange = message.extensionRanges.find((range) => field.number >= range.start && field.number <= range.end);
@@ -1294,7 +1322,7 @@ function validateExtensions(
         const isPackable = field.mapKeyType === undefined
           && field.label === "repeated"
           && (packableTypes.has(field.type as ScalarType) || extensionValueType?.kind === "enum");
-        if (!isPackable) {
+        if (packedOption.value === true && !isPackable) {
           diagnostics.push(issue(file, "invalid-option", "The packed option can only be specified for repeated primitive or enum fields.", packedOption.span.start));
         }
       }
@@ -1332,8 +1360,7 @@ function validateExtensions(
       }
       const declaration = extensionRange?.declarations.find((item) => item.number === field.number);
       const declarationRequired = extensionRange?.verification === "declaration"
-        || (extensionRange?.declarations.length ?? 0) > 0
-        || (file.syntax === "editions" && field.number >= 525_000_000);
+        || (extensionRange?.declarations.length ?? 0) > 0;
       if (declarationRequired && declaration === undefined) {
         diagnostics.push(issue(file, "invalid-field-number", `Extension field ${field.name} requires a declaration in ${target.fullName}.`, field.span.start));
       }
@@ -1369,10 +1396,16 @@ function validateExtensions(
 
   const walk = (items: readonly ProtoDeclaration[], scope: string): void => {
     for (const declaration of items) {
-      if (declaration.kind === "extend") check(declaration, scope);
+      if (declaration.kind === "extend") {
+        check(declaration, scope);
+        walk(declaration.groups ?? [], scope);
+      }
       else if (declaration.kind === "message") {
         const messageScope = joinName(scope, declaration.name);
-        for (const extension of declaration.extends) check(extension, messageScope);
+        for (const extension of declaration.extends) {
+          check(extension, messageScope);
+          walk(extension.groups ?? [], messageScope);
+        }
         walk(declaration.messages, messageScope);
       }
     }
@@ -1393,9 +1426,13 @@ function collectExtensions(
     for (const declaration of items) {
       if (declaration.kind === "extend") {
         result.push({ extension: declaration, scope: currentScope });
+        walk(declaration.groups ?? [], currentScope);
       } else if (declaration.kind === "message") {
         const messageScope = joinName(currentScope, declaration.name);
-        for (const extension of declaration.extends) result.push({ extension, scope: messageScope });
+        for (const extension of declaration.extends) {
+          result.push({ extension, scope: messageScope });
+          walk(extension.groups ?? [], messageScope);
+        }
         walk(declaration.messages, messageScope);
       }
     }

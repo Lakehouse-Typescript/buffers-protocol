@@ -1,12 +1,11 @@
+import { PluginWireError } from '../error-definitions.js';
 export interface WireField {
   readonly number: number;
   readonly wireType: number;
   readonly value: bigint | Uint8Array;
 }
 
-export class PluginWireError extends Error {
-  readonly name = "PluginWireError";
-}
+export { PluginWireError } from '../error-definitions.js';
 
 export const DEFAULT_RECURSION_LIMIT = 100;
 
@@ -60,7 +59,7 @@ export function getString(fields: readonly WireField[], number: number): string 
   const bytes = getBytes(fields, number);
   if (bytes === undefined) return undefined;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch (error) {
     throw new PluginWireError(`Field ${number} contains invalid UTF-8: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -76,7 +75,7 @@ export function getRepeatedBytes(fields: readonly WireField[], number: number): 
 export function getRepeatedStrings(fields: readonly WireField[], number: number): readonly string[] {
   return getRepeatedBytes(fields, number).map((bytes) => {
     try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     } catch (error) {
       throw new PluginWireError(`Field ${number} contains invalid UTF-8: ${error instanceof Error ? error.message : String(error)}`);
     }

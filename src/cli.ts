@@ -15,6 +15,7 @@ interface CliOptions {
   readonly schemaModule: string;
   readonly suffix: string;
   readonly includeSourceOptions: boolean;
+  readonly fastBinary: boolean;
 }
 
 interface LoadedInputs {
@@ -28,7 +29,8 @@ async function main(args: readonly string[]): Promise<void> {
     return;
   }
   if (args.includes("--version")) {
-    process.stdout.write("buffers-protocol 0.1.0\n");
+    const packageInfo = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    process.stdout.write(`buffers-protocol ${packageInfo.version}\n`);
     return;
   }
   const options = parseArguments(args);
@@ -42,6 +44,7 @@ async function main(args: readonly string[]): Promise<void> {
     schemaModule: options.schemaModule,
     outputSuffix: options.suffix,
     includeSourceOptions: options.includeSourceOptions,
+    fastBinary: options.fastBinary,
   });
   const outputDirectory = resolve(options.outDir);
   for (const output of generated) {
@@ -60,6 +63,7 @@ function parseArguments(args: readonly string[]): CliOptions {
   let schemaModule = "buffers-protocol";
   let suffix = "_pb.ts";
   let includeSourceOptions = false;
+  let fastBinary = true;
   let readOptions = true;
   for (let index = 0; index < args.length; index++) {
     const argument = args[index]!;
@@ -73,7 +77,11 @@ function parseArguments(args: readonly string[]): CliOptions {
       if (value === undefined || value.startsWith("-")) throw new Error(`Option ${flag} requires a value.`);
       return value;
     };
-    if (flag === "--include-source-options") {
+    if (flag === "--fast-binary") {
+      if (inlineValue === undefined || inlineValue === "true") fastBinary = true;
+      else if (inlineValue === "false") fastBinary = false;
+      else throw new Error(`Option ${flag} expects true or false.`);
+    } else if (flag === "--include-source-options") {
       if (inlineValue === undefined || inlineValue === "true") includeSourceOptions = true;
       else if (inlineValue === "false") includeSourceOptions = false;
       else throw new Error(`Option ${flag} expects true or false.`);
@@ -86,7 +94,7 @@ function parseArguments(args: readonly string[]): CliOptions {
   }
   if (inputs.length === 0) throw new Error("Provide at least one .proto file. Use --help to see the available options.");
   if (!suffix.endsWith(".ts") || suffix.includes("/") || suffix.includes("\\")) throw new Error("--suffix must be a file suffix such as _pb.ts.");
-  return { inputs, protoPaths, outDir, runtimeModule, schemaModule, suffix, includeSourceOptions };
+  return { inputs, protoPaths, outDir, runtimeModule, schemaModule, suffix, includeSourceOptions, fastBinary };
 }
 
 function splitFlag(argument: string): [string, string | undefined] {
@@ -214,6 +222,8 @@ Options:
       --suffix <suffix>      Generated file suffix (default: _pb.ts)
       --include-source-options[=true|false]
                              Keep RETENTION_SOURCE options in generated descriptors
+      --fast-binary[=true|false]
+                             Generate specialized binary codecs (default: true)
   -h, --help                 Show this help
       --version              Show the package version
 `;

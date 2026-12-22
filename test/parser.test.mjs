@@ -354,10 +354,11 @@ test("validates Proto2 default types, enum values, and integer ranges", () => {
     'syntax = "proto2"; message M { optional int32 value = 1 [default = 1, default = 2]; }',
     "duplicate_default.proto",
   )]), /more than once/);
-  assert.throws(() => compileProtoFiles([parseProto(
+  const oneofDefault = compileProtoFiles([parseProto(
     'syntax = "proto2"; message M { oneof selection { int32 value = 1 [default = 1]; } }',
     "oneof_default.proto",
-  )]), /cannot declare a default value/);
+  )]);
+  assert.equal(oneofDefault.messages.get("M").fieldsByName.get("value").defaultValue, 1);
   assert.throws(() => compileProtoFiles([parseProto(
     'syntax = "proto3"; message M { optional int32 value = 1 [default = 1]; }',
     "proto3_default.proto",
@@ -756,7 +757,7 @@ test("covers linker enum, import, visibility, defaults, and extension validation
   const strictFile = parseProto(`edition = "2026"; package strict; export message Outer { message Nested {} }`, "strict.proto");
   invalid([strictFile, parseProto(`edition = "2026"; package app; import "strict.proto"; message Use { strict.Outer.Nested value = 1; }`, "strict-client.proto")], /local to strict.proto/);
 
-  invalid([parseProto(`syntax = "proto3"; extend Missing { optional int32 value = 1; }`)], /Extension declarations are available/);
+  invalid([parseProto(`syntax = "proto3"; extend Missing { optional int32 value = 1; }`)], /Unknown extension target/);
   invalid([parseProto(`syntax = "proto2"; extend Missing { optional int32 value = 1; }`)], /Unknown extension target/);
   const extensionErrors = parseProto(`
     syntax = "proto2";

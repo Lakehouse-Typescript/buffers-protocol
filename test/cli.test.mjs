@@ -198,10 +198,11 @@ test("CLI reports legacy ProtoJSON collisions as warnings", async () => {
   }
 });
 
-test("CLI reports its version and validates option syntax", () => {
+test("CLI reports its package version and validates option syntax", async () => {
   const version = spawnSync(process.execPath, [cliPath, "--version"], { encoding: "utf8" });
   assert.equal(version.status, 0);
-  assert.match(version.stdout, /^buffers-protocol \d+\.\d+\.\d+\n$/);
+  const packageInfo = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(version.stdout, `buffers-protocol ${packageInfo.version}\n`);
 
   const noInputs = spawnSync(process.execPath, [cliPath], { encoding: "utf8" });
   assert.notEqual(noInputs.status, 0);

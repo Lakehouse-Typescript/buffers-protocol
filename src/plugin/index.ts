@@ -59,6 +59,7 @@ export function generateFromCodeGeneratorRequest(request: CodeGeneratorRequest):
     ...(parameters.schema_module === undefined ? {} : { schemaModule: parameters.schema_module }),
     ...(parameters.suffix === undefined ? {} : { outputSuffix: parameters.suffix }),
     includeSourceOptions: parameters.include_source_options === "true",
+    fastBinary: parameters.fast_binary !== "false",
   };
   const outputs = generateTypeScript(schema, options);
   return outputs;
@@ -117,7 +118,7 @@ function parseParameters(value: string): Record<string, string> {
     const separator = item.indexOf("=");
     const key = separator < 0 ? item : item.slice(0, separator);
     const optionValue = separator < 0 ? "" : item.slice(separator + 1);
-    if (key !== "runtime_module" && key !== "schema_module" && key !== "suffix" && key !== "include_source_options") {
+    if (key !== "runtime_module" && key !== "schema_module" && key !== "suffix" && key !== "include_source_options" && key !== "fast_binary") {
       throw new Error(`Unsupported plugin parameter ${JSON.stringify(key)}.`);
     }
     if (Object.hasOwn(result, key)) throw new Error(`Plugin parameter ${JSON.stringify(key)} was provided more than once.`);
@@ -125,6 +126,9 @@ function parseParameters(value: string): Record<string, string> {
   }
   if (result.include_source_options !== undefined && result.include_source_options !== "true" && result.include_source_options !== "false") {
     throw new Error("The include_source_options parameter must be true or false.");
+  }
+  if (result.fast_binary !== undefined && result.fast_binary !== "true" && result.fast_binary !== "false") {
+    throw new Error("The fast_binary parameter must be true or false.");
   }
   if (result.suffix !== undefined && (!result.suffix.endsWith(".ts") || result.suffix.includes("/") || result.suffix.includes("\\"))) {
     throw new Error("The suffix parameter must be a file suffix such as _pb.ts.");
