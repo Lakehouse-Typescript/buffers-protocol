@@ -42,7 +42,7 @@ directory. It requires CMake, Ninja, a C++ compiler, curl, unzip and SHA-256
 tools. Linux x86-64 uses the pinned `protoc` download. Set `PROTOBUF_PROTOC`
 to a `protoc` 35.1 executable on other platforms. Set
 `PROTOBUF_CONFORMANCE_DIR` to reuse a build directory across runs.
-The CI run includes recommended cases and enables strict duplicate-field
+The runner includes recommended cases and enables strict duplicate-field
 parsing for the suite's duplicate-key checks.
 
 ProtoJSON parsing uses the last value for duplicate fields and oneof members.
