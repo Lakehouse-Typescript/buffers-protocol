@@ -27,6 +27,32 @@ function compare(bytes, options = {}) {
   assert.deepEqual(outcome(descriptor, bytes, options), outcome(general, bytes, options, generalSchema));
 }
 
+test('scalar children match general decoding through merges and malformed input', () => {
+  const local = compileProtoFiles([parseProto(`syntax = "proto3";
+    message Root { Leaf single = 1; repeated Leaf many = 2; }
+    message Leaf { int32 count = 1; sint64 amount = 2; string text = 3; repeated uint32 values = 4; bytes data = 5; }
+  `, 'scalar-child.proto')]);
+  const fallback = asGeneral(local);
+  const check = (bytes, options = {}) => assert.deepEqual(
+    outcome('Root', bytes, options, local), outcome('Root', bytes, options, fallback),
+  );
+  const first = encodeMessage(local, 'Root', { single: { count: 7, values: [1] }, many: [{ text: '東京' }] });
+  const second = encodeMessage(local, 'Root', { single: { amount: -9n, values: [2], data: Uint8Array.of(3) } });
+  const merged = Uint8Array.from([...first, ...second]);
+  check(merged);
+  assert.deepEqual(decodeMessage(local, 'Root', merged).single.values, [1, 2]);
+  let state = 0x5e1fc10d;
+  const random = () => {
+    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+    return state >>> 0;
+  };
+  for (let index = 0; index < 2000; index++) {
+    const bytes = new Uint8Array(merged);
+    for (let count = 1 + random() % 3; count > 0; count--) bytes[random() % bytes.length] ^= 1 << (random() % 8);
+    check(bytes, { preserveUnknownFields: Boolean(index & 1), recursionLimit: index % 4 });
+  }
+});
+
 test('nested decoding matches the general decoder on valid and mutated messages', () => {
   let state = 0x81a73c45;
   function random() {
