@@ -41,6 +41,11 @@ test('conformance testee exchanges framed binary, JSON and error responses', asy
       { messageType, requestedOutputFormat: 1, payload: { case: 'jsonPayload', value: '{"optionalInt32":42}' } },
       { messageType, requestedOutputFormat: 1, payload: { case: 'jsonPayload', value: '{' } },
       { messageType: 'unknown.Message', requestedOutputFormat: 1 },
+      { messageType: 'protobuf_test_messages.edition_unstable.TestAllTypesEditionUnstable' },
+      { messageType, requestedOutputFormat: 1 },
+      { messageType, requestedOutputFormat: 1, payload: { case: 'jspbPayload', value: '[]' } },
+      { messageType, requestedOutputFormat: 3, payload: { case: 'protobufPayload', value: new Uint8Array() } },
+      { messageType, payload: { case: 'protobufPayload', value: new Uint8Array() } },
     ];
     const frames = requests.map((request) => {
       const body = encodeMessage(schema, 'conformance.ConformanceRequest', request);
@@ -64,7 +69,12 @@ test('conformance testee exchanges framed binary, JSON and error responses', asy
     assert.deepEqual(responses[1], { case: 'jsonPayload', value: '{"optionalInt32":42}' });
     assert.deepEqual(responses[2], { case: 'protobufPayload', value: Uint8Array.of(8, 42) });
     assert.equal(responses[3].case, 'parseError');
-    assert.equal(responses[4].case, 'skipped');
+    assert.equal(responses[4].case, 'runtimeError');
+    assert.equal(responses[5].case, 'skipped');
+    assert.equal(responses[6].case, 'runtimeError');
+    assert.equal(responses[7].case, 'skipped');
+    assert.equal(responses[8].case, 'skipped');
+    assert.equal(responses[9].case, 'runtimeError');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

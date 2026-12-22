@@ -29,7 +29,10 @@ const supported = new Set([
 function respond(request) {
   const result = (name, value) => encodeMessage(schema, 'conformance.ConformanceResponse', { result: { case: name, value } });
   if (request.messageType === 'conformance.FailureSet') return result('protobufPayload', new Uint8Array());
-  if (!supported.has(request.messageType)) return result('skipped', `Unsupported message type ${request.messageType}.`);
+  if (request.messageType === 'protobuf_test_messages.edition_unstable.TestAllTypesEditionUnstable') {
+    return result('skipped', 'The upstream UNSTABLE edition is experimental.');
+  }
+  if (!supported.has(request.messageType)) return result('runtimeError', `Unexpected message type ${request.messageType}.`);
   const type = request.messageType;
   const input = request.payload;
   let message;
@@ -40,7 +43,8 @@ function respond(request) {
         ignoreUnknownFields: request.testCategory === 3, rejectDuplicateFields: true,
       }); break;
       case 'textPayload': message = parseMessageText(schema, type, input.value); break;
-      default: return result('skipped', 'Unsupported input format.');
+      case 'jspbPayload': return result('skipped', 'JSPB is internal to Google.');
+      default: return result('runtimeError', 'Unexpected input format.');
     }
   } catch (error) {
     return result('parseError', String(error.message ?? error));
@@ -49,8 +53,9 @@ function respond(request) {
     switch (request.requestedOutputFormat) {
       case 1: return result('protobufPayload', encodeMessage(schema, type, message));
       case 2: return result('jsonPayload', stringifyMessage(schema, type, message));
+      case 3: return result('skipped', 'JSPB is internal to Google.');
       case 4: return result('textPayload', stringifyMessageText(schema, type, message, { printUnknownFields: request.printUnknownFields }));
-      default: return result('skipped', 'Unsupported output format.');
+      default: return result('runtimeError', 'Unexpected output format.');
     }
   } catch (error) {
     return result('serializeError', String(error.message ?? error));
