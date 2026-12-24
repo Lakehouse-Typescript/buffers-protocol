@@ -94,9 +94,10 @@ test('generated oneof decoding preserves presence, merging and wire errors', asy
     }, label: 'label' };
     return { value, reads: () => reads };
   };
-  const generatedInput = changingChoice(), runtimeInput = changingChoice();
-  assert.deepEqual(outcome(Choice.encode, generatedInput.value), outcome(encode, runtimeInput.value));
-  assert.equal(generatedInput.reads(), runtimeInput.reads());
+  // The required check reads the selection first, then the writer reads it once and cannot mix two selections.
+  const changing = changingChoice();
+  assert.deepEqual(Choice.encode(changing.value), encode({ ...first('text', 'changed'), label: 'label' }));
+  assert.equal(changing.reads(), 2);
   const a = encode(first('child', { label: 'first', values: [1] }));
   const b = encode(first('child', { ...first('count', 2), values: [2] }));
   const switchCase = encode(first('text', ''));

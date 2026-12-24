@@ -11,7 +11,7 @@ const schema = compileProtoFiles([parseProto([
 ].join('\n'), 'scalars.proto')]);
 const descriptor = schema.messages.get('Scalars');
 // Preserve the fields while selecting the general encoder.
-const general = { ...descriptor, syntax: 'proto2' };
+const general = { ...descriptor, syntax: 'proto2', extensionRanges: [{ start: 536870911, end: 536870911 }] };
 
 function outcome(message, value, options) {
   try { return { bytes: encodeMessage(schema, message, value, options) }; }
@@ -40,7 +40,7 @@ test('scalar encoding matches the general encoder at boundaries and for invalid 
   compare(value, { deterministic: true });
   compare(value, { checkRequired: false });
   const high = schema.messages.get('High');
-  assert.deepEqual(outcome(high, { value: -1n }), outcome({ ...high, syntax: 'proto2' }, { value: -1n }));
+  assert.deepEqual(outcome(high, { value: -1n }), outcome({ ...high, syntax: 'proto2', extensionRanges: [{ start: 536870911, end: 536870911 }] }, { value: -1n }));
 });
 
 test('scalar encoding matches the general encoder on varied messages', () => {
@@ -75,7 +75,7 @@ test('scalar encoding preserves property access and custom defaults', () => {
   assert.deepEqual(readOrder(descriptor), readOrder(general));
   const fields = descriptor.fields.map((field) => field.name === 'signed' ? { ...field, defaultValue: 7 } : field);
   const custom = { ...descriptor, fields };
-  const customGeneral = { ...custom, syntax: 'proto2' };
+  const customGeneral = { ...custom, syntax: 'proto2', extensionRanges: [{ start: 536870911, end: 536870911 }] };
   for (const signed of [0, 7, 8]) {
     assert.deepEqual(outcome(custom, { signed }), outcome(customGeneral, { signed }));
   }

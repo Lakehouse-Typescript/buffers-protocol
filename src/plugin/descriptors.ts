@@ -1,3 +1,4 @@
+import { toJsonName } from "../compiler/linker.js";
 import { featureNames, featureValues } from "../feature-set.js";
 import type {
   ExtensionDeclaration,
@@ -114,6 +115,7 @@ export function fileDescriptorToProto(input: DescriptorProtoInput): ProtoFile {
     options: fileOptions,
     declarations,
     span: sourceSpan(name, sourceInfo, []),
+    isFromDescriptor: true,
   };
 }
 
@@ -311,7 +313,7 @@ function parseField(
   const labelSpecified = syntax === "proto2" || syntax === "proto3" && (labelCode === 3 || proto3Optional);
   let fieldTypeName = scalarNames.get(fieldType);
   let mapKeyType: string | undefined;
-  if (fieldType === 10 || fieldType === 11 || fieldType === 14) fieldTypeName = normalizeType(typeName ?? "");
+  if (fieldType === 10 || fieldType === 11 || fieldType === 14) fieldTypeName = ensureLeadingDot(typeName ?? "");
   if (fieldTypeName === undefined) throw new PluginWireError(`Field ${name} has unsupported descriptor type ${fieldType}.`);
   if (fieldType === 11 && labelCode === 3) {
     const entry = mapEntries.get(normalizeType(typeName ?? ""));
@@ -320,13 +322,14 @@ function parseField(
       const value = entry.fields.map((bytes) => parseWireFields(bytes)).find((item) => getInt32(item, 3) === 2);
       if (key === undefined || value === undefined) throw new PluginWireError(`Map entry ${entry.fullName} must contain key and value fields.`);
       mapKeyType = scalarNames.get(Number(getVarint(key, 5) ?? 0n));
-      fieldTypeName = scalarNames.get(Number(getVarint(value, 5) ?? 0n)) ?? normalizeType(getString(value, 6) ?? "");
+      fieldTypeName = scalarNames.get(Number(getVarint(value, 5) ?? 0n)) ?? ensureLeadingDot(getString(value, 6) ?? "");
       if (mapKeyType === undefined) throw new PluginWireError(`Map entry ${entry.fullName} has an invalid key type.`);
     }
   }
   const options = decodeOptions(getBytes(fields, 8), "field", source, sourceInfo, [...path, 8]);
   if (defaultText !== undefined) options.push(option("default", parseDefault(defaultText, fieldType), source, sourceInfo, [...path, 7]));
-  if (jsonName !== undefined) options.push(option("json_name", jsonName, source, sourceInfo, [...path, 10]));
+  // protoc fills in the JSON name of every field, so only a custom one is an option.
+  if (jsonName !== undefined && jsonName !== toJsonName(name)) options.push(option("json_name", jsonName, source, sourceInfo, [...path, 10]));
   return {
     kind: "field",
     name,

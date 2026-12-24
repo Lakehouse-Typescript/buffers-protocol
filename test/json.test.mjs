@@ -179,8 +179,9 @@ test("maps ProtoJSON names, enums, base64, maps, oneofs, and 64-bit integers", (
   assert.throws(() => parseMessageJson(descriptors, "json.Record", `{"color":2147483648}`), /int32 range/);
   assert.throws(() => toJson(descriptors, "json.Record", { color: 2 ** 40 }), /int32 range/);
   assert.throws(() => toJson(descriptors, "json.Record", { count: 1n << 63n }), /outside the int64 range/);
-  assert.equal(parseMessageJson(descriptors, "json.Record", `{"count":9007199254740993}`).count, 9_007_199_254_740_992n);
-  assert.throws(() => parseMessageJson(descriptors, "json.Record", `{"count":9223372036854775807}`), /outside the int64 range/);
+  assert.equal(parseMessageJson(descriptors, "json.Record", `{"count":9007199254740993}`).count, 9_007_199_254_740_993n);
+  assert.equal(parseMessageJson(descriptors, "json.Record", `{"count":9223372036854775807}`).count, 2n ** 63n - 1n);
+  assert.throws(() => parseMessageJson(descriptors, "json.Record", `{"count":9223372036854775808}`), /outside the int64 range/);
   assert.throws(() => parseMessageJson(descriptors, "json.Record", `{"count":1.0000000000000001}`), /nonzero fractional portion/);
   assert.throws(() => fromJson(descriptors, "json.Record", { payload: "YQ=" }), /padding/);
   assert.throws(() => fromJson(descriptors, "json.Record", { labels: { nope: "value" } }), /integer map key/);
@@ -257,12 +258,12 @@ test("validates ProtoJSON nesting, ranges, and singular null behavior", () => {
   const absent = fromJson(descriptors, "Input", { number: null, values: null });
   assert.equal(absent.number, 0);
   assert.deepEqual(absent.values, []);
-  assert.throws(() => parseMessageJson(descriptors, "Input", `{"number": 1e999999}`), /exponent is too large/);
+  assert.throws(() => parseMessageJson(descriptors, "Input", `{"number": 1e999999}`), /Expected an integer/);
   assert.throws(() => parseMessageJson(descriptors, "Input", `{"ratio": 1e400}`), /outside the finite range/);
   assert.throws(() => fromJson(descriptors, "Input", { ratio: Infinity }), /finite JSON number/);
   assert.throws(() => fromJson(descriptors, "Input", { ratio: 1n }), /floating-point special string/);
   assert.throws(() => fromJson(descriptors, "Input", { state: 2 ** 40 }), /int32 range/);
-  assert.equal(parseMessageJson(descriptors, "Input", `{"wide":9007199254740993}`).wide, 9_007_199_254_740_992n);
+  assert.equal(parseMessageJson(descriptors, "Input", `{"wide":9007199254740993}`).wide, 9_007_199_254_740_993n);
   assert.equal(parseMessageJson(descriptors, "Input", `{"wide":"9007199254740993"}`).wide, 9_007_199_254_740_993n);
   assert.throws(() => fromJson(descriptors, "Input", { number: 2 ** 40 }), /int32 range/);
   assert.throws(() => fromJson(descriptors, "Input", { values: [1, null] }), /cannot contain null/);
@@ -466,7 +467,7 @@ test("covers scalar edge cases, Any validation, WKT values, and lossless JSON pa
   assert.equal(parseMessageJson(descriptors, "EdgeCases", `{"ratio":2.5}`).ratio, 2.5);
   assert.equal(fromJson(descriptors, "EdgeCases", { name: "User01" }).name, "User01");
   assert.throws(() => fromJson(descriptors, "EdgeCases", { count: "-1" }), /uint64 range/);
-  assert.throws(() => parseMessageJson(descriptors, "EdgeCases", `{"count":1e999}`), /integer JSON number/);
+  assert.throws(() => parseMessageJson(descriptors, "EdgeCases", `{"count":1e999}`), /Expected an integer/);
   assert.throws(() => fromJson(descriptors, "EdgeCases", { ratio: "not-a-float" }), /floating-point special string/);
   assert.throws(() => fromJson(descriptors, "EdgeCases", { ratio: Infinity }), /finite JSON number/);
   assert.throws(() => toJson(descriptors, "EdgeCases", { enabled: 1 }), /booleans/);

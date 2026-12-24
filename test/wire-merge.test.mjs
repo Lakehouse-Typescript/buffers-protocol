@@ -35,7 +35,7 @@ test('encodes map entries with default keys, long values and nested messages', (
   const long = 'ü'.repeat(150);
   const labels = Object.fromEntries([['', ''], ['__proto__', 'safe'], ['long', long]]);
   const value = { labels, children: { child: { value: long } } };
-  const expected = join(bytes(1, []), bytes(1, join(text(1, '__proto__'), text(2, 'safe'))),
+  const expected = join(bytes(1, join(text(1, ''), text(2, ''))), bytes(1, join(text(1, '__proto__'), text(2, 'safe'))),
     bytes(1, join(text(1, 'long'), text(2, long))), bytes(2, join(text(1, 'child'), bytes(2, text(1, long)))));
   assert.deepEqual(encodeMessage(schema, 'Root', value), expected);
   const decoded = decodeMessage(schema, 'Root', expected);

@@ -1,4 +1,8 @@
 export { defaultRegistry, SchemaRegistry, registerFileDescriptor, registerSchemaDescriptor, resolveExtensionDescriptor, resolveMessageDescriptor } from "./registry.js";
+export { decodeWith, encodeWith, keepUnknownField, readNested, readNestedMessage, registerCodec, writeMessage, writeNested, writeNestedMessage } from "./codec.js";
+export type { ReadMessage, WriteMessage } from "./codec.js";
+export { registerCompactFile } from "./define-file.js";
+export type { CompactEnum, CompactExtensionRange, CompactField, CompactFile, CompactMessage, CompactOption } from "./define-file.js";
 export { ExtensionSet } from "./extensions.js";
 export { fromJson, parseMessageJson, stringifyMessage, toJson } from "./json.js";
 export type { JsonOptions, JsonValue } from "./json.js";

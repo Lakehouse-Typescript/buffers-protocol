@@ -36,7 +36,7 @@ test('generated nested codecs match recursive, repeated and imported messages', 
   assert.deepEqual(ts.getPreEmitDiagnostics(program).map((item) => ts.flattenDiagnosticMessageText(item.messageText, '\n')), []);
   const tree = files.find((file) => file.name === 'tree_pb.ts');
   assert.ok(tree);
-  assert.match(tree.content, /decodeMessage\(\$\$protobuf_runtime\.defaultRegistry, "nested\.External", bytes/);
+  assert.match(tree.content, /readNestedMessage\(reader, "nested\.External"/);
   const javascript = ts.transpileModule(tree.content, { compilerOptions: {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,
   } }).outputText;

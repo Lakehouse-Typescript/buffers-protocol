@@ -3,7 +3,7 @@
 Protocol Buffers for TypeScript and JavaScript: a schema compiler, typed
 generator, runtime, and `protoc` plugin for Proto2, Proto3, and Editions.
 
-[Quick start](#install) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Generated code](#generated-code) · [ProtoJSON](#protojson) · [TextFormat](#textformat) · [Development](#development) · [License](#license)
 
 The project targets modern Node.js and browsers. Generated messages use plain
 TypeScript objects, and 64-bit integer fields use `bigint` so their full wire
@@ -17,6 +17,63 @@ npm install buffers-protocol
 
 ## Quick start
 
+Describe your messages in `proto/shop.proto`:
+
+```proto
+syntax = "proto3";
+package shop.v1;
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_PAID = 1;
+}
+
+message Order {
+  int64 id = 1;
+  string customer = 2;
+  OrderStatus status = 3;
+  repeated string items = 4;
+  oneof payment {
+    string card_token = 5;
+    int64 invoice_number = 6;
+  }
+}
+```
+
+Generate `generated/shop_pb.ts` from it:
+
+```sh
+npx buffers-protocol generate --proto-path proto --out-dir generated proto/shop.proto
+```
+
+Then create, encode and decode messages:
+
+```ts
+import { Order, OrderStatus } from './generated/shop_pb.ts';
+
+const order = Order.create({
+  id: 7n,
+  customer: 'Ada',
+  status: OrderStatus.ORDER_STATUS_PAID,
+  items: ['book'],
+  payment: { case: 'cardToken', value: 'tok_1' },
+});
+
+const bytes = Order.encode(order);
+const decoded = Order.decode(bytes);
+
+console.log(decoded.id, decoded.customer); // 7n Ada
+if (decoded.payment?.case === 'cardToken') console.log(decoded.payment.value); // tok_1
+console.log(JSON.stringify(Order.toJson(decoded)));
+```
+
+Node.js 22.18 and later run this file as it is. If you compile with `tsc`,
+import `./generated/shop_pb.js` instead.
+
+### Without generated code
+
+The runtime also compiles schemas itself. Messages then have no types of their own:
+
 ```ts
 import { compileProtoFiles, createMessage, decodeMessage, encodeMessage, parseProto } from 'buffers-protocol';
 
@@ -28,104 +85,10 @@ const bytes = encodeMessage(schema, 'Order', order);
 const received = decodeMessage(schema, 'Order', bytes);
 ```
 
-## Development
+## Generated code
 
-```sh
-npm install
-npm run build
-npm test
-```
-
-Run the upstream Protobuf conformance suite with `npm run test:conformance`.
-The script verifies and builds the pinned upstream sources in a temporary
-directory. It requires CMake, Ninja, a C++ compiler, curl, unzip and SHA-256
-tools. Linux x86-64 uses the pinned `protoc` download. Set `PROTOBUF_PROTOC`
-to a `protoc` 35.1 executable on other platforms. Set
-`PROTOBUF_CONFORMANCE_DIR` to reuse a build directory across runs.
-The runner includes recommended cases and enables strict duplicate-field
-parsing for the suite's duplicate-key checks.
-
-ProtoJSON parsing uses the last value for duplicate fields and oneof members.
-Set `rejectDuplicateFields: true` to reject duplicates and conflicting oneof
-members. Use `parseMessageJson()` when duplicate keys in the original JSON
-text need to be detected.
-
-The compiler accepts `.proto` source files directly. The `protoc-gen-protobuf-typescript`
-plugin also accepts standard `CodeGeneratorRequest` messages, so generated
-bindings fit into existing Protocol Buffers workflows.
-Comments from `.proto` source and descriptor `SourceCodeInfo` are available on
-schema spans and appear as JSDoc on generated files, types, fields, enum values,
-services, and methods. Plugin diagnostics use the original line and column when
-the request includes source information.
-
-Use the CLI to generate bindings directly from source files:
-
-```sh
-npm exec -- buffers-protocol generate --proto-path proto --out-dir generated proto/api.proto
-```
-
-Generated bindings specialize eligible Proto2, Proto3 and Editions messages.
-They support scalar fields, explicit presence, enums, oneofs, and recursive or
-repeated length-delimited messages. Imported fields can use the runtime codec
-while the surrounding message keeps its generated codec. Maps support string,
-boolean and integer keys with scalar, enum or message values. Map keys use their string
-representation in the TypeScript object. Proto3 custom options can extend the
-standard Protobuf option messages. Generated decoders also handle ordinary fields
-in messages with extension ranges. The standard codec handles registered
-extensions, required fields, groups, unknown fields and duplicate singular
-messages when needed. Both paths preserve wire validation and the same message representation.
-
-The runtime preserves map entries containing unknown closed-enum values in
-`unknownFieldsSymbol`. Set `preserveUnknownFields: false` to omit those entries
-when decoding.
-
-The runtime specializes encoding for common scalar-only Proto3 messages and
-decoding for scalar fields in nested Proto3 messages. The standard decoder
-handles other fields and wire cases.
-
-Runtime and generated decoding omit empty `$extensions` sets on Proto3 messages
-without extension ranges by default. Messages with extensions retain their
-extension storage. Set `omitEmptyExtensions: false` to retain empty sets in
-decoded objects. Generated `decode` methods accept the same options as
-`decodeMessage`. Creation retains the usual representation.
-
-```ts
-import { decodeMessage } from 'buffers-protocol/runtime';
-import { Order } from './generated/orders_pb.js';
-
-const message = decodeMessage(schema, 'orders.Order', bytes, {
-  omitEmptyExtensions: false,
-});
-
-const generatedMessage = Order.decode(bytes, { omitEmptyExtensions: false });
-```
-
-Use `--fast-binary=false`, `fastBinary: false` or `fast_binary=false` to
-generate the standard codecs and reduce the size of the generated bindings.
-
-Encoding, decoding and initialization checks use a default nesting limit of 100.
-The runtime APIs accept a `recursionLimit` up to `MAX_MESSAGE_RECURSION` (512).
-Larger limits use that maximum. Cyclic message objects produce a `WireFormatError`.
-
-## TextFormat
-
-Read and write [Protobuf TextFormat](https://protobuf.dev/reference/protobuf/textformat-spec/)
-with the same schema and message objects used by the binary and ProtoJSON APIs.
-
-```ts
-import { parseMessageText, stringifyMessageText } from 'buffers-protocol/runtime';
-
-const message = parseMessageText(schema, 'orders.Order', 'id: 42');
-const text = stringifyMessageText(schema, 'orders.Order', message);
-```
-
-TextFormat supports registered extensions and MessageSet type names.
-Parsing accepts `maxBytes` and `recursionLimit`. Printing accepts
-`recursionLimit`, `expandAny` for registered message types, and
-`printUnknownFields` for wire-field inspection.
-
-The npm package exposes the `protoc-gen-protobuf-typescript` plugin. When its
-executable is on `PATH`, `protoc` discovers it by name:
+The CLI reads `.proto` source files directly. To use `protoc` instead, put the
+`protoc-gen-protobuf-typescript` executable of this package on `PATH`:
 
 ```sh
 protoc --proto_path=proto --protobuf-typescript_out=. proto/api.proto
@@ -148,6 +111,97 @@ generated exports distinct when protobuf names flatten to the same name.
 Schema types can also use JavaScript built-in names such as `Object`, `Map` and
 `Uint8Array`. Generated bindings keep those export names.
 
+Generated APIs provide `get<Field>`, `has<Field>`, and `clear<Field>` helpers
+for fields with explicit presence. Getters return the stored value or its
+protobuf default while `has<Field>` reports whether the field is present.
+Extension reads follow the same model: `ExtensionSet.get()` and `.has()` expose
+stored presence, while `getExtensionValue(schema, message, extension)` returns
+the stored value or its protobuf default without changing presence.
+
+Binary encoding validates field names, map objects, and oneof selections. Set a oneof with
+its group name and a `{ case, value }` object, using a field name from the group
+as `case`.
+
+Comments from `.proto` files appear as JSDoc on generated files, types, fields,
+enum values, services and methods.
+
+Each message has its own encoder and decoder. Use `--fast-binary=false`,
+`fastBinary: false` or `fast_binary=false` to generate smaller files that use
+the codec of the runtime instead. Both write the same bytes and read the same
+messages.
+
+### Decoding options
+
+Generated `decode` methods accept the same options as `decodeMessage`.
+
+Messages without extension ranges have no `$extensions` set after decoding. Set
+`omitEmptyExtensions: false` to add an empty one:
+
+```ts
+const message = Order.decode(bytes, { omitEmptyExtensions: false });
+```
+
+Fields that the schema does not know, or that have another wire type, are kept
+in `unknownFieldsSymbol` and written again by the encoder. So are unknown values
+of closed enums. Set `preserveUnknownFields: false` to drop them.
+
+Encoding, decoding and initialization checks use a default nesting limit of 100.
+The runtime APIs accept a `recursionLimit` up to `MAX_MESSAGE_RECURSION` (512).
+Larger limits use that maximum. Cyclic message objects produce a `WireFormatError`.
+
+### Copying messages
+
+When you edit a decoded message and forward it to a newer service, use
+`cloneMessage()` to retain unknown wire fields along with extensions and
+oneof state:
+
+```ts
+import { cloneMessage, encodeMessage } from 'buffers-protocol/runtime';
+
+const updated = cloneMessage(schema, 'orders.Order', decodedOrder);
+updated.status = 'shipped';
+const bytes = encodeMessage(schema, 'orders.Order', updated);
+```
+
+`cloneMessage()` also copies nested messages, maps, and repeated fields, so the
+updated message can be changed independently of the decoded value.
+
+## ProtoJSON
+
+```ts
+import { parseMessageJson, stringifyMessage } from 'buffers-protocol/runtime';
+
+const json = stringifyMessage(schema, 'Order', order);
+const parsed = parseMessageJson(schema, 'Order', json);
+```
+
+`fromJson` and `toJson` do the same with values that are already parsed. Prefer
+`parseMessageJson` for JSON text: it reads unquoted 64-bit integers exactly,
+which `JSON.parse` rounds.
+
+The last value wins when a field or a oneof occurs twice. Set
+`rejectDuplicateFields: true` to reject such input. Duplicate keys in the text
+can only be found by `parseMessageJson`.
+
+## TextFormat
+
+Read and write [Protobuf TextFormat](https://protobuf.dev/reference/protobuf/textformat-spec/)
+with the same schema and message objects used by the binary and ProtoJSON APIs.
+
+```ts
+import { parseMessageText, stringifyMessageText } from 'buffers-protocol/runtime';
+
+const message = parseMessageText(schema, 'orders.Order', 'id: 42');
+const text = stringifyMessageText(schema, 'orders.Order', message);
+```
+
+TextFormat supports registered extensions and MessageSet type names.
+Parsing accepts `maxBytes` and `recursionLimit`. Printing accepts
+`recursionLimit`, `expandAny` for registered message types, and
+`printUnknownFields` for wire-field inspection.
+
+## Schema descriptors
+
 Schema descriptors preserve Proto2 defaults and Editions defaults on singular
 non-oneof fields with explicit presence. Byte defaults use `Uint8Array` to
 retain their exact octets, and string defaults are validated as UTF-8.
@@ -169,31 +223,37 @@ For Edition 2024 and later, the CLI resolves `import option` definitions for
 custom option compilation while keeping generated modules focused on selected
 schemas and their regular imports.
 
-Generated APIs provide `get<Field>`, `has<Field>`, and `clear<Field>` helpers
-for fields with explicit presence. Getters return the stored value or its
-protobuf default while `has<Field>` reports whether the field is present.
-Extension reads follow the same model: `ExtensionSet.get()` and `.has()` expose
-stored presence, while `getExtensionValue(schema, message, extension)` returns
-the stored value or its protobuf default without changing presence.
+Comments and source positions are available on the spans of a compiled schema.
+Generated descriptors leave them out. Errors of the `protoc` plugin use the
+original line and column when the request includes source information.
 
-Binary encoding validates field names, map objects, and oneof selections. Set a oneof with
-its group name and a `{ case, value }` object, using a field name from the group
-as `case`.
+## Numeric batches
 
-When you edit a decoded message and forward it to a newer service, use
-`cloneMessage()` to retain unknown wire fields along with extensions and
-oneof state:
+After building, run `node scripts/benchmark-numeric-batch.mjs` to measure
+25,000-row batches with repeated fixed32, sint32 and uint32 fields.
+The [benchmark](scripts/benchmark-numeric-batch.mjs) compares fresh
+`Array.from` conversions with reusing three fixed-length arrays and reports
+encoding, decoding and typed-array output times separately. It checks every
+value against the input columns. For fixed-length batches, refill the arrays
+after the synchronous encoder returns. For a shorter final batch, resize
+each array to the current row count before encoding.
 
-```ts
-import { cloneMessage, encodeMessage } from 'buffers-protocol/runtime';
+## Development
 
-const updated = cloneMessage(schema, 'orders.Order', decodedOrder);
-updated.status = 'shipped';
-const bytes = encodeMessage(schema, 'orders.Order', updated);
+```sh
+npm install
+npm run build
+npm test
 ```
 
-`cloneMessage()` also copies nested messages, maps, and repeated fields, so the
-updated message can be changed independently of the decoded value.
+Run the upstream Protobuf conformance suite with `npm run test:conformance`.
+The script verifies and builds the pinned upstream sources in a temporary
+directory. It requires CMake, Ninja, a C++ compiler, curl, unzip and SHA-256
+tools. Linux x86-64 uses the pinned `protoc` download. Set `PROTOBUF_PROTOC`
+to a `protoc` 35.1 executable on other platforms. Set
+`PROTOBUF_CONFORMANCE_DIR` to reuse a build directory across runs.
+The runner includes recommended cases and enables strict duplicate-field
+parsing for the suite's duplicate-key checks.
 
 ## License
 

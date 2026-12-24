@@ -39,23 +39,23 @@
     },
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     },
     "./compiler": {
       "types": "./dist/compiler/index.d.ts",
-      "import": "./dist/compiler/index.js"
+      "default": "./dist/compiler/index.js"
     },
     "./runtime": {
       "types": "./dist/runtime/index.d.ts",
-      "import": "./dist/runtime/index.js"
+      "default": "./dist/runtime/index.js"
     },
     "./codegen": {
       "types": "./dist/codegen/index.d.ts",
-      "import": "./dist/codegen/index.js"
+      "default": "./dist/codegen/index.js"
     },
     "./plugin": {
       "types": "./dist/plugin/index.d.ts",
-      "import": "./dist/plugin/index.js"
+      "default": "./dist/plugin/index.js"
     }
   },
   "bin": {

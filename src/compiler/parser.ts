@@ -24,6 +24,9 @@ import type {
 
 const maxFieldNumber = 536_870_911;
 const maxMessageSetExtensionNumber = 2_147_483_646;
+// The limit of protoc.
+const maxMessageNesting = 31;
+const maxAggregateNesting = 100;
 
 type ParsedNumberRange = NumberRange & { readonly usesMax?: boolean };
 type ParsedExtensionRange = ExtensionRange & { readonly usesMax?: boolean };
@@ -37,6 +40,8 @@ export class ProtoParser {
   private syntax: ProtoFile["syntax"] = "proto2";
   private edition: number | undefined;
   private hasHeader = false;
+  private messageDepth = 0;
+  private aggregateDepth = 0;
 
   constructor(
     private readonly tokens: readonly Token[],
@@ -141,6 +146,18 @@ export class ProtoParser {
   private parseMessage(visibility?: "local" | "export", documentationStart?: Token): ProtoMessage {
     const start = this.expectText("message");
     const name = this.expectIdentifier().text;
+    const body = this.parseMessageBody();
+    return {
+      kind: "message",
+      name,
+      ...(visibility === undefined ? {} : { visibility }),
+      ...body,
+      span: spanFromTokens(start, this.previous(), documentationStart),
+    };
+  }
+
+  private parseMessageBody(): Omit<ProtoMessage, "kind" | "name" | "visibility" | "span"> {
+    if (++this.messageDepth > maxMessageNesting) this.fail("invalid-declaration", "Reached maximum recursion limit for nested messages.");
     const fields: ProtoField[] = [];
     const oneofs: ProtoOneof[] = [];
     const messages: ProtoMessage[] = [];
@@ -151,20 +168,20 @@ export class ProtoParser {
     const reservedNames: string[] = [];
     const options: ProtoOption[] = [];
     this.expectText("{");
-
     while (!this.isText("}") && !this.atEnd()) {
       if (this.matchText(";")) continue;
-      const nestedVisibility = this.parseVisibilityModifier();
+      const visibility = this.parseVisibilityModifier();
       if (this.isText("message")) {
-        messages.push(this.parseMessage(nestedVisibility?.value, nestedVisibility?.token));
+        messages.push(this.parseMessage(visibility?.value, visibility?.token));
       } else if (this.isText("enum")) {
-        enums.push(this.parseEnum(nestedVisibility?.value, nestedVisibility?.token));
+        enums.push(this.parseEnum(visibility?.value, visibility?.token));
       } else if (this.isText("option")) {
         options.push(...this.parseOptionStatement());
       } else if (this.isText("oneof")) {
-        const oneof = this.parseOneof();
+        const { oneof, groups } = this.parseOneof();
         oneofs.push(oneof);
         fields.push(...oneof.fields);
+        messages.push(...groups);
       } else if (this.isText("extend")) {
         extendsList.push(this.parseExtend());
       } else if (this.isText("reserved")) {
@@ -179,12 +196,9 @@ export class ProtoParser {
         if (parsed.group !== undefined) messages.push(parsed.group);
       }
     }
-
-    const end = this.expectText("}");
+    this.expectText("}");
+    this.messageDepth--;
     return {
-      kind: "message",
-      name,
-      ...(visibility === undefined ? {} : { visibility }),
       fields,
       oneofs,
       messages,
@@ -194,14 +208,14 @@ export class ProtoParser {
       reservedRanges,
       reservedNames,
       options,
-      span: spanFromTokens(start, end, documentationStart),
     };
   }
 
-  private parseOneof(): ProtoOneof {
+  private parseOneof(): { oneof: ProtoOneof; groups: ProtoMessage[] } {
     const start = this.expectText("oneof");
     const name = this.expectIdentifier().text;
     const fields: ProtoField[] = [];
+    const groups: ProtoMessage[] = [];
     const options: ProtoOption[] = [];
     this.expectText("{");
     while (!this.isText("}") && !this.atEnd()) {
@@ -210,11 +224,19 @@ export class ProtoParser {
         options.push(...this.parseOptionStatement());
         continue;
       }
-      const field = this.parseField("optional", name);
-      fields.push(field);
+      if (this.isText("optional") || this.isText("required") || this.isText("repeated")) {
+        this.fail("invalid-declaration", "Labels are not allowed on fields inside a oneof.");
+      }
+      if (this.isText("group")) {
+        const { field, group } = this.parseGroup("optional", false, this.current(), name);
+        fields.push(field);
+        groups.push(group);
+      } else {
+        fields.push(this.parseFieldAfterLabel("optional", name, false, this.current()));
+      }
     }
     const end = this.expectText("}");
-    return { name, fields, options, synthetic: false, span: spanFromTokens(start, end) };
+    return { oneof: { name, fields, options, synthetic: false, span: spanFromTokens(start, end) }, groups };
   }
 
   private parseFieldOrGroup(): { field: ProtoField; group?: ProtoMessage } {
@@ -229,19 +251,11 @@ export class ProtoParser {
     return { field: this.parseFieldAfterLabel(label, undefined, labelSpecified, fieldStart) };
   }
 
-  private parseField(label: ProtoField["label"], oneof?: string): ProtoField {
-    if (this.isText("optional") || this.isText("required") || this.isText("repeated")) {
-      this.fail("invalid-declaration", "Labels are not allowed on fields inside a oneof.");
-    }
-    if (this.isText("group")) this.fail("invalid-declaration", "Group fields are not allowed inside a oneof.");
-    const field = this.parseFieldAfterLabel(label, oneof, false, this.current());
-    return field;
-  }
-
   private parseFieldAfterLabel(label: ProtoField["label"], oneof: string | undefined, labelSpecified: boolean, start: Token): ProtoField {
     let mapKeyType: string | undefined;
     let type: string;
-    if (this.matchText("map")) {
+    if (this.isText("map") && this.peekToken(1).text === "<") {
+      this.advance();
       if (labelSpecified || oneof !== undefined) this.fail("invalid-declaration", "Map fields cannot have a label or belong to a oneof.");
       this.expectText("<");
       mapKeyType = this.parseTypeName();
@@ -274,67 +288,30 @@ export class ProtoParser {
     };
   }
 
-  private parseGroup(label: ProtoField["label"], labelSpecified: boolean, fieldStart: Token): { field: ProtoField; group: ProtoMessage } {
+  private parseGroup(
+    label: ProtoField["label"],
+    labelSpecified: boolean,
+    fieldStart: Token,
+    oneof?: string,
+  ): { field: ProtoField; group: ProtoMessage } {
     const start = this.expectText("group");
-    const name = this.expectIdentifier().text;
+    const nameToken = this.expectIdentifier();
+    const name = nameToken.text;
+    if (!/^[A-Z]/.test(name)) throw new ProtoDiagnostic("invalid-declaration", "Group names must start with a capital letter.", nameToken.location);
     this.expectText("=");
     const number = this.parseIntegerAsNumber("field number");
     const options = this.parseFieldOptions();
-    const fields: ProtoField[] = [];
-    const oneofs: ProtoOneof[] = [];
-    const messages: ProtoMessage[] = [];
-    const enums: ProtoEnum[] = [];
-    const extendsList: ProtoExtend[] = [];
-    const extensionRanges: ParsedExtensionRange[] = [];
-    const reservedRanges: NumberRange[] = [];
-    const reservedNames: string[] = [];
-    const messageOptions: ProtoOption[] = [];
-    this.expectText("{");
-    while (!this.isText("}") && !this.atEnd()) {
-      if (this.matchText(";")) continue;
-      const nestedVisibility = this.parseVisibilityModifier();
-      if (this.isText("message")) messages.push(this.parseMessage(nestedVisibility?.value, nestedVisibility?.token));
-      else if (this.isText("enum")) enums.push(this.parseEnum(nestedVisibility?.value, nestedVisibility?.token));
-      else if (this.isText("option")) messageOptions.push(...this.parseOptionStatement());
-      else if (this.isText("oneof")) {
-        const oneof = this.parseOneof();
-        oneofs.push(oneof);
-        fields.push(...oneof.fields);
-      } else if (this.isText("extend")) extendsList.push(this.parseExtend());
-      else if (this.isText("reserved")) {
-        const parsed = this.parseReserved();
-        reservedRanges.push(...parsed.ranges);
-        reservedNames.push(...parsed.names);
-      } else if (this.isText("extensions")) extensionRanges.push(...this.parseExtensionRanges());
-      else {
-        const parsed = this.parseFieldOrGroup();
-        fields.push(parsed.field);
-        if (parsed.group !== undefined) messages.push(parsed.group);
-      }
-    }
-    const end = this.expectText("}");
-    const group: ProtoMessage = {
-      kind: "message",
-      name,
-      fields,
-      oneofs,
-      messages,
-      enums,
-      extends: extendsList,
-      extensionRanges: this.finalizeExtensionRanges(extensionRanges, messageOptions),
-      reservedRanges,
-      reservedNames,
-      options: messageOptions,
-      span: spanFromTokens(start, end),
-    };
-    const fieldName = name.toLowerCase();
+    const body = this.parseMessageBody();
+    const end = this.previous();
+    const group: ProtoMessage = { kind: "message", name, ...body, span: spanFromTokens(start, end) };
     const field: ProtoField = {
       kind: "field",
-      name: fieldName,
+      name: name.toLowerCase(),
       number,
       type: name,
       label,
       labelSpecified,
+      ...(oneof === undefined ? {} : { oneof }),
       group,
       options,
       span: spanFromTokens(fieldStart, end),
@@ -352,47 +329,40 @@ export class ProtoParser {
 
   private parseInlineOption(): ProtoOption {
     const start = this.current();
-    const name = this.parseOptionName();
-    this.expectText("=");
-    const valueStart = this.index;
-    const value = this.parseConstant();
-    const valueEnd = this.index;
-    const numericValueKind = this.numericValueKind(valueStart, value);
-    const numericValueSign = this.numericValueSign(valueStart, value);
-    const stringValueBytes = name === "default" && typeof value === "string"
-      ? this.stringLiteralBytes(valueStart, valueEnd)
-      : undefined;
-    return {
-      name,
-      value,
-      span: spanFromTokens(start, this.previous()),
-      ...(numericValueKind === undefined ? {} : { numericValueKind }),
-      ...(numericValueSign === undefined ? {} : { numericValueSign }),
-      ...(stringValueBytes === undefined ? {} : { stringValueBytes }),
-    };
+    const option = this.parseOptionAssignment();
+    return { ...option, span: spanFromTokens(start, this.previous()) };
   }
 
   private parseOptionStatement(): ProtoOption[] {
     const start = this.expectText("option");
+    const option = this.parseOptionAssignment();
+    const end = this.expectText(";");
+    return expandFeatureOption({ ...option, span: spanFromTokens(start, end) });
+  }
+
+  private parseOptionAssignment(): Omit<ProtoOption, "span"> {
     const name = this.parseOptionName();
     this.expectText("=");
     const valueStart = this.index;
+    const token = this.current();
+    // Lists, `<...>` and `+` are only valid inside an aggregate value.
+    if (token.kind === "punctuation" && token.text !== "{" && token.text !== "-") {
+      this.fail("unexpected-token", token.text === "+"
+        ? "An option value cannot have a leading plus sign."
+        : `Expected an option value, got ${this.describe(token)}.`);
+    }
     const value = this.parseConstant();
-    const valueEnd = this.index;
-    const end = this.expectText(";");
     const numericValueKind = this.numericValueKind(valueStart, value);
-    const numericValueSign = this.numericValueSign(valueStart, value);
     const stringValueBytes = name === "default" && typeof value === "string"
-      ? this.stringLiteralBytes(valueStart, valueEnd)
+      ? this.stringLiteralBytes(valueStart, this.index)
       : undefined;
-    return expandFeatureOption({
+    return {
       name,
       value,
-      span: spanFromTokens(start, end),
       ...(numericValueKind === undefined ? {} : { numericValueKind }),
-      ...(numericValueSign === undefined ? {} : { numericValueSign }),
+      ...(numericValueKind !== undefined && token.text === "-" ? { numericValueSign: "negative" as const } : {}),
       ...(stringValueBytes === undefined ? {} : { stringValueBytes }),
-    });
+    };
   }
 
   private stringLiteralBytes(startIndex: number, endIndex: number): Uint8Array {
@@ -408,18 +378,10 @@ export class ProtoParser {
   }
 
   private numericValueKind(valueStart: number, value: ProtoConstant): ProtoOption["numericValueKind"] {
-    if (typeof value !== "number" && typeof value !== "bigint") return undefined;
-    let index = valueStart;
-    if (this.tokens[index]?.text === "+" || this.tokens[index]?.text === "-") index++;
-    const token = this.tokens[index];
-    if (token?.kind !== "number") return undefined;
-    return isIntegerToken(token) ? "integer" : "number";
-  }
-
-  private numericValueSign(valueStart: number, value: ProtoConstant): ProtoOption["numericValueSign"] {
-    if (typeof value !== "number" && typeof value !== "bigint") return undefined;
-    const sign = this.tokens[valueStart]?.text;
-    return sign === "+" ? "positive" : sign === "-" ? "negative" : undefined;
+    if (typeof value === "bigint") return "integer";
+    if (typeof value !== "number") return undefined;
+    const token = this.tokens[this.tokens[valueStart]?.text === "-" ? valueStart + 1 : valueStart];
+    return token?.kind === "number" ? "number" : undefined;
   }
 
   private parseOptionName(): string {
@@ -440,7 +402,12 @@ export class ProtoParser {
   }
 
   private parseConstant(): ProtoConstant {
-    if (this.isText("{") || this.isText("<")) return this.parseAggregate();
+    if (this.isText("{") || this.isText("<")) {
+      if (++this.aggregateDepth > maxAggregateNesting) this.fail("invalid-option", "Option value is nested too deeply.");
+      const value = this.parseAggregate();
+      this.aggregateDepth--;
+      return value;
+    }
     if (this.matchText("[")) {
       const values: ProtoConstant[] = [];
       if (!this.isText("]")) {
@@ -451,23 +418,24 @@ export class ProtoParser {
       return values;
     }
 
-    let sign = 1n;
-    let signed = false;
-    if (this.matchText("-")) {
-      sign = -1n;
-      signed = true;
-    } else if (this.matchText("+")) {
-      signed = true;
-    }
+    const signed = this.matchText("-");
     const token = this.current();
     if (token.kind === "string") {
       if (signed) this.fail("unexpected-token", "A sign can only precede a numeric value.");
       return this.parseStringLiteral();
     }
     if (token.kind === "number") {
+      if (isIntegerToken(token)) {
+        const magnitude = parseIntegerToken(token);
+        if (magnitude <= (signed ? 1n << 63n : (1n << 64n) - 1n)) {
+          this.advance();
+          return signed ? -magnitude : magnitude;
+        }
+        // protoc reads a larger decimal literal as a floating-point number.
+        if (/^0./.test(token.text)) this.fail("unexpected-token", "Integer out of range.");
+      }
       this.advance();
-      if (isIntegerToken(token)) return BigInt(sign) * parseIntegerToken(token);
-      return Number(token.text) * Number(sign);
+      return signed ? -Number(token.text) : Number(token.text);
     }
     if (token.kind === "identifier") {
       if (token.text === "true" || token.text === "false") {
@@ -476,12 +444,11 @@ export class ProtoParser {
         return token.text === "true";
       }
       if (token.text === "inf" || token.text === "nan") {
-        if (signed && sign > 0n) this.fail("unexpected-token", "A positive sign cannot precede inf or nan.");
         this.advance();
-        return token.text === "inf" ? (sign < 0n ? -Infinity : Infinity) : Number.NaN;
+        return token.text === "nan" ? Number.NaN : signed ? -Infinity : Infinity;
       }
-      if (signed) this.fail("unexpected-token", "A sign can only precede a numeric value.");
-      return { identifier: this.parseQualifiedName(true) } satisfies ProtoIdentifier;
+      if (signed) this.fail("unexpected-token", "Identifier after '-' symbol must be inf or nan.");
+      return { identifier: this.advance().text } satisfies ProtoIdentifier;
     }
     this.fail("unexpected-token", `Expected an option value, got ${this.describe(token)}.`);
   }
@@ -503,10 +470,11 @@ export class ProtoParser {
         this.expectText("]");
         name = `[${extension}]`;
       } else {
-        name = this.parseQualifiedName(true);
+        name = this.expectIdentifier().text;
       }
-      this.matchText(":");
+      const hasColon = this.matchText(":");
       const value = this.parseConstant();
+      if (!hasColon && !isMessageValue(value)) this.fail("unexpected-token", `Expected ":" after ${JSON.stringify(name)}.`);
       entries.push({ name, value });
       this.matchText(",");
       this.matchText(";");
@@ -562,9 +530,12 @@ export class ProtoParser {
     this.expectText("reserved");
     const ranges: NumberRange[] = [];
     const names: string[] = [];
-    if (this.current().kind === "string" || (this.syntax === "editions" && this.current().kind === "identifier" && !isIntegerToken(this.current()))) {
-      names.push(this.parseStringLiteralOrIdentifier());
-      while (this.matchText(",")) names.push(this.parseStringLiteralOrIdentifier());
+    if (this.current().kind === "string") {
+      if (this.syntax === "editions") this.fail("invalid-declaration", "Reserved names must be identifiers in editions, not string literals.");
+      do names.push(this.parseStringLiteral()); while (this.matchText(","));
+    } else if (this.current().kind === "identifier") {
+      if (this.syntax !== "editions") this.fail("invalid-declaration", "Reserved names must be string literals. (Only editions supports identifiers.)");
+      do names.push(this.expectIdentifier().text); while (this.matchText(","));
     } else {
       ranges.push(numberRangeValue(this.parseNumberRange(enumNumbers)));
       while (this.matchText(",")) {
@@ -646,13 +617,13 @@ export class ProtoParser {
     const type = stringConstant(values.get("type")) ?? identifierConstant(values.get("type"));
     const reserved = values.get("reserved") ?? false;
     const repeated = values.get("repeated") ?? false;
-    if (number === undefined || fullName === undefined || type === undefined) {
-      this.fail("invalid-option", "An extension declaration requires number, full_name, and type fields.");
-    }
     if (typeof reserved !== "boolean" || typeof repeated !== "boolean") {
       this.fail("invalid-option", "Extension declaration reserved and repeated fields must be booleans.");
     }
-    return { number, fullName, type, reserved, repeated, span };
+    if (number === undefined || (!reserved && (fullName === undefined || type === undefined))) {
+      this.fail("invalid-option", "An extension declaration requires number, full_name, and type fields.");
+    }
+    return { number, fullName: fullName ?? "", type: type ?? "", reserved, repeated, span };
   }
 
   private parseExtend(): ProtoExtend {
@@ -756,8 +727,6 @@ export class ProtoParser {
     if (this.matchText("-")) {
       if (!allowNegative) this.fail("unexpected-token", `${context} cannot be negative.`);
       sign = -1n;
-    } else {
-      this.matchText("+");
     }
     const token = this.current();
     if (!isIntegerToken(token)) this.fail("unexpected-token", `Expected an integer for ${context}.`);
@@ -787,11 +756,6 @@ export class ProtoParser {
       offset += chunk.length;
     }
     return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
-  }
-
-  private parseStringLiteralOrIdentifier(): string {
-    if (this.current().kind === "string") return this.parseStringLiteral();
-    return this.expectIdentifier().text;
   }
 
   private isTypeAllowedAsMapKey(type: string): boolean {
@@ -873,6 +837,11 @@ function numberRangeValue(range: ParsedNumberRange): NumberRange {
 
 function isProtoAggregate(value: ProtoConstant): value is ProtoAggregate {
   return typeof value === "object" && value !== null && "entries" in value && Array.isArray(value.entries);
+}
+
+/** Reports whether a value may follow a field name without a colon. */
+function isMessageValue(value: ProtoConstant): boolean {
+  return Array.isArray(value) ? value.length > 0 && value.every(isMessageValue) : isProtoAggregate(value);
 }
 
 function expandFeatureOption(option: ProtoOption): ProtoOption[] {

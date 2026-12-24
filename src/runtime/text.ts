@@ -1,7 +1,8 @@
-import type { ExtensionDescriptor, FieldDescriptor, FieldType, MessageDescriptor, ScalarType, SchemaDescriptor } from "../schema.js";
+import type { ExtensionDescriptor, FieldDescriptor, FieldType, MessageDescriptor, SchemaDescriptor } from "../schema.js";
+import { shortestFloat } from "./float.js";
 import { ExtensionSet } from "./extensions.js";
 import { resolveMessageDescriptor } from "./registry.js";
-import { isTextTypeUrl, joinTextBytes, TextLexer, type TextToken } from "./text-lexer.js";
+import { isTextTypeUrl, joinTextBytes, TextLexer } from "./text-lexer.js";
 import {
   assertInitialized, BinaryReader, createMessage, decodeMessage, DEFAULT_MAX_MESSAGE_BYTES,
   encodeMessage, isMessageSetDescriptor, MAX_MESSAGE_RECURSION, unknownFieldsSymbol, WireFormatError, type MessageValue,
@@ -476,7 +477,7 @@ function formatTextScalar(schema: SchemaDescriptor, type: FieldType, value: unkn
     if (number === Infinity) return "inf";
     if (number === -Infinity) return "-inf";
     if (Object.is(number, -0)) return "-0";
-    return String(type === "float" ? Math.fround(number) : number);
+    return String(type === "float" ? shortestFloat(Math.fround(number)) : number);
   }
   return String(value);
 }

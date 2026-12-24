@@ -12,7 +12,7 @@ const descriptor = schema.messages.get('Root');
 
 // Keep the fields while selecting the general decoder throughout the message tree.
 function asGeneral(registry) {
-  const messages = new Map([...registry.messages].map(([name, message]) => [name, { ...message, syntax: 'proto2' }]));
+  const messages = new Map([...registry.messages].map(([name, message]) => [name, { ...message, syntax: 'proto2', extensionRanges: [{ start: 536870911, end: 536870911 }] }]));
   return { ...registry, messages };
 }
 const generalSchema = asGeneral(schema);
@@ -200,7 +200,7 @@ test('nested decoding falls back for unsupported child shapes', () => {
 test('planned decoding preserves open and closed enum values', () => {
   const local = compileProtoFiles([
     parseProto('syntax = "proto2"; package legacy; enum Status { UNKNOWN = 0; READY = 1; DONE = 2; }', 'legacy.proto'),
-    parseProto(`syntax = "proto3"; import "legacy.proto";
+    parseProto(`edition = "2023"; import "legacy.proto";
       enum OpenStatus { UNSPECIFIED = 0; ACTIVE = 1; }
       message Parent { legacy.Status status = 1; repeated legacy.Status statuses = 2;
         OpenStatus open_status = 3; repeated OpenStatus open_statuses = 4; }
@@ -212,7 +212,7 @@ test('planned decoding preserves open and closed enum values', () => {
     assert.deepEqual(outcome('Parent', bytes, options, local), outcome('Parent', bytes, options, general));
   }
   const decoded = decodeMessage(local, 'Parent', bytes);
-  assert.equal(decoded.status, 0);
+  assert.equal(decoded.status, undefined);
   assert.deepEqual(decoded.statuses, [0, 1, 2]);
   assert.equal(decoded.openStatus, 99);
   assert.deepEqual(decoded.openStatuses, [1, 99]);

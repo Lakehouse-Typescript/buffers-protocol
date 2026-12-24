@@ -83,11 +83,22 @@ export function resolveExtensionDescriptor(
 ): ExtensionDescriptor | undefined {
   const normalizedExtendee = normalizeTypeName(extendee);
   if (schema instanceof SchemaRegistry) return schema.getExtension(normalizedExtendee, fieldNumber);
-  for (const extension of schema.extensions.values()) {
-    if (extension.extendee === normalizedExtendee && extension.field.number === fieldNumber) return extension;
+  if (schema.extensions.size === 0) return undefined;
+  let index = extensionIndexes.get(schema.extensions);
+  if (index === undefined || index.size !== schema.extensions.size) {
+    index = { size: schema.extensions.size, byNumber: new Map() };
+    for (const extension of schema.extensions.values()) {
+      index.byNumber.set(extensionNumberKey(extension.extendee, extension.field.number), extension);
+    }
+    extensionIndexes.set(schema.extensions, index);
   }
-  return undefined;
+  return index.byNumber.get(extensionNumberKey(normalizedExtendee, fieldNumber));
 }
+
+const extensionIndexes = new WeakMap<SchemaDescriptor["extensions"], {
+  readonly size: number;
+  readonly byNumber: Map<string, ExtensionDescriptor>;
+}>();
 
 export function normalizeTypeName(name: string): string {
   return name.startsWith(".") ? name.slice(1) : name;

@@ -27,7 +27,7 @@ test('generated decoders preserve extensions and unknown fields', async (t) => {
     runtimeModule: fileURLToPath(new URL('../dist/runtime/index.js', import.meta.url)),
     schemaModule: fileURLToPath(new URL('../dist/index.js', import.meta.url)),
   })[0].content;
-  assert.match(source, /function \$\$read_Host\([^]*?switch \(reader\.readTag\(\)\)/);
+  assert.match(source, /function \$\$read_Host\([^]*?switch \(tag\)/);
   const directory = await mkdtemp(join(process.cwd(), '.generated-extension-decode-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'extensions.ts');

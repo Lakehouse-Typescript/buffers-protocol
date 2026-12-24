@@ -247,7 +247,7 @@ test("preserves serialized custom option bytes through plugin generation", () =>
 
   const generated = responseFile(processCodeGeneratorRequest(request(fileDescriptor, "custom-option.proto")));
   assert.match(generated.content, /"\$protobuf_options_wire"/);
-  assert.match(generated.content, /"rawOptionsBytes": new globalThis\.Uint8Array\(/);
+  assert.match(generated.content, /rawOptionsBytes: new globalThis\.Uint8Array\(/);
 
   const emptyOptionsFile = fileDescriptorToProto({
     name: "empty-options.proto",
@@ -351,7 +351,7 @@ test("filters source-retained custom options from protoc runtime descriptors", (
     encodeMessageField(50_003, [encodeStringField(2, "nested_public")]),
   ])).join(", ");
   const sourceOptionBytes = Array.from(encodeStringField(50_001, "secret")).join(", ");
-  assert.ok(defaultGenerated.includes('"rawOptionsBytes": new globalThis.Uint8Array([' + runtimeOptionBytes + '])'));
+  assert.ok(defaultGenerated.includes('rawOptionsBytes: new globalThis.Uint8Array([' + runtimeOptionBytes + '])'));
   assert.equal(defaultGenerated.includes(sourceOptionBytes), false);
   assert.equal(defaultGenerated.includes("nested_secret"), false);
 
@@ -407,7 +407,7 @@ test("preserves enum, enum value, and oneof options in generated descriptors", (
   assert.deepEqual(schema.messages.get("api.Record").oneofOptions.get("selection").find((option) => option.rawOptionsBytes !== undefined).rawOptionsBytes, customOption);
 
   const generated = responseFile(processCodeGeneratorRequest(request(fileDescriptor, "scoped-options.proto")));
-  assert.equal((generated.content.match(/"rawOptionsBytes"/g) ?? []).length, 3);
+  assert.equal((generated.content.match(/rawOptionsBytes:/g) ?? []).length, 3);
 });
 
 test("implements CodeGeneratorRequest and returns generated TypeScript files", () => {
@@ -430,10 +430,10 @@ test("implements CodeGeneratorRequest and returns generated TypeScript files", (
   assert.equal(generated.name, "api_gen.ts");
   assert.match(generated.content, /export interface Greeting/);
   const fast = responseFile(processCodeGeneratorRequest(request(fileDescriptor, "api.proto", "fast_binary=true")));
-  assert.match(fast.content, /new \$\$protobuf_runtime\.BinaryReader/);
-  assert.match(generated.content, /new \$\$protobuf_runtime\.BinaryReader/);
+  assert.match(fast.content, /\$\$protobuf_runtime\.decodeWith/);
+  assert.match(generated.content, /\$\$protobuf_runtime\.decodeWith/);
   const standard = responseFile(processCodeGeneratorRequest(request(fileDescriptor, "api.proto", "fast_binary=false")));
-  assert.doesNotMatch(standard.content, /new \$\$protobuf_runtime\.BinaryReader/);
+  assert.doesNotMatch(standard.content, /\$\$protobuf_runtime\.decodeWith/);
   assert.match(generated.content, /displayName": string/);
 });
 
@@ -709,7 +709,7 @@ test("maps Editions descriptors and preserves 64-bit and map field types", () =>
   assert.match(generated.content, /"sequence"\?: bigint/);
   assert.match(generated.content, /"values": \{ \[key: string\]: bigint \}/);
   assert.match(generated.content, /\$protobuf_feature_set_wire/);
-  assert.match(generated.content, /"rawFeatureSet": "4004d23e021003"/);
+  assert.match(generated.content, /rawFeatureSet: "4004d23e021003"/);
   assert.match(generated.content, /"features\.repeated_field_encoding"/);
   assert.match(generated.content, /"EXPANDED"/);
   assert.equal((generated.content.match(/"packed": true/g) ?? []).length, 0);

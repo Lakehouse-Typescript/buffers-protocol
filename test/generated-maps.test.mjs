@@ -21,7 +21,7 @@ test('generated string maps match the runtime across scalar and message values',
   const generated = generateTypeScript(schema, { runtimeModule: fileURLToPath(new URL('../dist/runtime/index.js', import.meta.url)),
     schemaModule: fileURLToPath(new URL('../dist/index.js', import.meta.url)) })[0].content;
   assert.match(generated, /for \(const key of globalThis\.Object\.keys\(field\d+ as object\)\)/);
-  assert.match(generated, /\$\$write_Child\(writer, item as Child, depth \+ 1, true\)/);
+  assert.match(generated, /writeNested\(writer, \$\$write_Child, item as Child, depth \+ 1\)/);
   const dir = await mkdtemp(join(process.cwd(), '.generated-maps-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'maps.ts');
@@ -111,8 +111,8 @@ test('generated message maps use imported descriptors and preserve merged entrie
   const schemaModule = fileURLToPath(new URL('../dist/index.js', import.meta.url));
   const generated = generateTypeScript(schema, { runtimeModule, schemaModule });
   const root = generated.find((file) => file.name === 'root_pb.ts');
-  assert.match(root.content, /encodeMessageAtDepth/);
-  assert.match(root.content, /decodeMessage/);
+  assert.match(root.content, /writeNestedMessage\(writer, "dep\.Child"/);
+  assert.match(root.content, /readNestedMessage\(reader, "dep\.Child"/);
   const dir = await mkdtemp(join(process.cwd(), '.generated-map-import-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of generated) await writeFile(join(dir, file.name), file.content);

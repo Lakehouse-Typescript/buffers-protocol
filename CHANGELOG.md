@@ -2,6 +2,20 @@
 
 ## 0.1.1 (unreleased)
 
+- **Breaking** Keep a field that arrives with another wire type as an unknown field, as Google's runtimes do. Such input was rejected before.
+- **Breaking** Reject schemas that `protoc` 37.1 rejects, such as a closed enum in a Proto3 message, a wrong value for a custom option, a missing required option field, `jstype` or `lazy` on an unsuitable field, or a non-lite file that imports a lite one.
+- Check and convert the values of custom options, including aggregate values, extensions of options and options that are set one field at a time.
+- Resolve type names from the innermost scope outwards, as `protoc` does, and keep full names from `protoc` unambiguous in the compiler plugin.
+- Generate much smaller files: descriptors use a compact form, and each message has one reader and one writer.
+- Use the generated codec for Proto2, Proto3 and Editions messages alike, with unknown fields, extensions, required fields and messages from other files.
+- Load generated files that share an import without replacing descriptors that are registered already.
+- Read unquoted 64-bit integers in ProtoJSON text exactly.
+- Read `null` elements in repeated `Value` and `NullValue` fields.
+- Print `float` fields in ProtoJSON and TextFormat with the fewest digits that keep the value, such as `0.1`.
+- Always write the key and the value of a map entry, and sort string keys by their UTF-8 bytes in deterministic output.
+- Return plain objects from `toJson`, instead of objects without a prototype.
+- Read and write ProtoJSON faster, and speed up strings, varints and packed fields.
+- Support `require('buffers-protocol')` in Node.js versions that can require ES modules.
 - **Breaking** Decode Proto3 messages without extension ranges without an empty `$extensions` set by default. Set `omitEmptyExtensions: false` to retain the previous shape.
 - Expose decoding options in generated bindings, including specialized Proto3 decoding with empty extension sets omitted.
 - Add TextFormat parsing and printing, including registered extensions, expanded Any values and unknown wire-field inspection.

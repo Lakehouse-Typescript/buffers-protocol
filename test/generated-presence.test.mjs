@@ -45,8 +45,8 @@ test('generated codecs preserve explicit presence and closed enum wire data', as
   t.after(() => rm(dir, { recursive: true, force: true }));
   for (const file of generated) {
     assert.match(file.content, /function \$\$read_Root\(/);
-    assert.match(file.content, /new \$\$protobuf_runtime\.BinaryReader/);
-    if (file.name === 'legacy_pb.ts') assert.match(file.content, /function \$\$read_Defaults\([^\n]+\n[^\n]+\n[^\n]+defaultRegistry/);
+    assert.match(file.content, /\$\$protobuf_runtime\.decodeWith/);
+    if (file.name === 'legacy_pb.ts') assert.match(file.content, /function \$\$read_Defaults\(/);
     await writeFile(join(dir, file.name), file.content);
     await writeFile(join(dir, file.name.replace(/\.ts$/, '.mjs')), ts.transpileModule(file.content, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },

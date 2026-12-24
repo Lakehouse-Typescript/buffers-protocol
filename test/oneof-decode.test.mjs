@@ -5,13 +5,13 @@ import { compileProtoFiles, decodeMessage, encodeMessage, parseProto, unknownFie
 const schema = compileProtoFiles([
   parseProto('syntax = "proto2"; package legacy; enum Status { UNKNOWN = 0; READY = 1; }' +
     'message Payload { required string name = 1; }', 'legacy.proto'),
-  parseProto(`syntax = "proto3"; import "legacy.proto";
+  parseProto(`edition = "2023"; import "legacy.proto"; option features.field_presence = IMPLICIT;
     message Root {
       oneof choice {
         string text = 1; Child child = 2; legacy.Status status = 3;
         int32 count = 4; bytes data = 5; legacy.Payload legacy = 6;
       }
-      optional string note = 7;
+      string note = 7 [features.field_presence = EXPLICIT];
       repeated sint32 numbers = 8;
       Child plain = 9;
       repeated Child children = 10;
@@ -31,7 +31,7 @@ const schema = compileProtoFiles([
   `, 'root.proto'),
 ]);
 const general = { ...schema, messages: new Map([...schema.messages].map(([name, message]) =>
-  [name, { ...message, syntax: 'proto2' }])) };
+  [name, { ...message, syntax: 'proto2', extensionRanges: [{ start: 536870911, end: 536870911 }] }])) };
 const concat = (...parts) => Uint8Array.from(parts.flatMap((part) => [...part]));
 const encode = (value) => encodeMessage(schema, 'Root', value);
 const choice = (name, value) => ({ choice: { case: name, value } });

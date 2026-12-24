@@ -1,4 +1,6 @@
 import { ProtoDiagnostic } from "./diagnostic.js";
+import { validateOptions } from "./options.js";
+import { isClosedEnum, joinName, normalizeFileName, scalarTypes, SymbolTable, visitExtends, type SymbolEntry } from "./symbols.js";
 import { includeWellKnownImports } from "./well-known.js";
 import type {
   EnumDescriptor,
@@ -7,7 +9,6 @@ import type {
   FileDescriptor,
   MessageDescriptor,
   ProtoConstant,
-  ProtoDeclaration,
   ProtoEnum,
   ProtoExtend,
   ProtoFile,
@@ -22,12 +23,7 @@ import type {
   ExtensionDescriptor,
 } from "../schema.js";
 
-const scalarTypes = new Set<ScalarType>([
-  "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64",
-  "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes",
-]);
-
-const packableTypes = new Set<ScalarType>([
+const packableTypes: ReadonlySet<string> = new Set<ScalarType>([
   "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64",
   "fixed32", "fixed64", "sfixed32", "sfixed64", "bool",
 ]);
@@ -42,14 +38,6 @@ const descriptorOptionMessages = new Set([
   "google.protobuf.OneofOptions", "google.protobuf.EnumOptions", "google.protobuf.EnumValueOptions",
   "google.protobuf.ServiceOptions", "google.protobuf.MethodOptions", "google.protobuf.ExtensionRangeOptions",
 ]);
-
-interface SymbolEntry {
-  readonly kind: "message" | "enum" | "service";
-  readonly fullName: string;
-  readonly file: ProtoFile;
-  readonly declaration: ProtoMessage | ProtoEnum | ProtoService;
-  readonly parentName: string;
-}
 
 export class ProtoCompileError extends Error {
   readonly name = "ProtoCompileError";
@@ -71,8 +59,8 @@ export interface ProtoCompileResult {
 export function compileProtoFilesWithDiagnostics(files: readonly ProtoFile[]): ProtoCompileResult {
   const sourceFiles = includeWellKnownImports(files);
   const diagnostics: ProtoDiagnostic[] = [];
-  const symbols = new Map<string, SymbolEntry>();
-  const filesByName = new Map<string, ProtoFile>();
+  const symbols = new SymbolTable();
+  const { filesByName } = symbols;
 
   for (const file of sourceFiles) {
     const normalizedName = normalizeFileName(file.sourceName);
@@ -84,14 +72,28 @@ export function compileProtoFilesWithDiagnostics(files: readonly ProtoFile[]): P
     filesByName.set(normalizedName, file);
     collectFileSymbols(file, symbols, diagnostics);
   }
+  for (const file of filesByName.values()) symbols.addMembers(file);
+  symbols.checkPackages(filesByName.values());
+  for (const conflict of symbols.conflicts) {
+    const where = conflict.previous === conflict.file ? "" : ` in file ${JSON.stringify(conflict.previous.sourceName)}`;
+    diagnostics.push(issue(
+      conflict.file,
+      "duplicate-symbol",
+      conflict.isPackage
+        ? `${JSON.stringify(conflict.fullName)} is already defined (as something other than a package)${where}.`
+        : `${JSON.stringify(conflict.fullName)} is already defined${where}. Enum values are siblings of their type, not children of it.`,
+      conflict.location,
+    ));
+  }
+  validateImportCycles(filesByName, diagnostics);
 
   for (const entry of symbols.values()) {
     if (entry.kind === "message") {
-      validateMessage(entry.declaration as ProtoMessage, entry, symbols, filesByName, diagnostics);
+      validateMessage(entry.declaration as ProtoMessage, entry, symbols, diagnostics);
     } else if (entry.kind === "enum") {
       validateEnum(entry.declaration as ProtoEnum, entry, symbols, diagnostics);
     } else {
-      validateService(entry.declaration as ProtoService, entry, symbols, filesByName, diagnostics);
+      validateService(entry.declaration as ProtoService, entry, symbols, diagnostics);
     }
   }
 
@@ -99,8 +101,13 @@ export function compileProtoFilesWithDiagnostics(files: readonly ProtoFile[]): P
   const extensionNumbers = new Map<string, string>();
   for (const file of sourceFiles) {
     validateFile(file, filesByName, diagnostics);
-    validateExtensions(file.declarations, file, symbols, filesByName, diagnostics, extensionNames, extensionNumbers);
+    validateExtensions(file, symbols, diagnostics, extensionNames, extensionNumbers);
   }
+  const reported = new Set(diagnostics.filter((item) => item.severity === "error").map(locationKey));
+  validateOptions(filesByName.values(), symbols, (file, message, location, severity) => {
+    const diagnostic = issue(file, "invalid-option", message, location, severity);
+    if (severity === "warning" || !reported.has(locationKey(diagnostic))) diagnostics.push(diagnostic);
+  });
   const errors = diagnostics.filter((diagnostic) => diagnostic.severity === "error");
   if (errors.length > 0) throw new ProtoCompileError(errors);
 
@@ -135,22 +142,21 @@ export function compileProtoFilesWithDiagnostics(files: readonly ProtoFile[]): P
 
   const extensions = new Map<string, ExtensionDescriptor>();
   for (const file of sourceFiles) {
-    for (const item of collectExtensions(file.declarations, file.packageName ?? "")) {
-      const target = resolveSymbol(item.extension.extendee, item.scope, file, symbols);
-      if (target === undefined || target.kind !== "message") continue;
+    visitExtends(file.declarations, file.packageName ?? "", (extension, scope) => {
+      const target = symbols.resolveType(extension.extendee, scope, file)!;
       const fileDescriptors = getFileDescriptors(descriptorsByFile, file.sourceName);
-      for (const field of item.extension.fields) {
-        const fullName = joinName(item.scope, field.name);
+      for (const field of extension.fields) {
+        const fullName = joinName(scope, field.name);
         const descriptor: ExtensionDescriptor = {
           fullName,
           extendee: target.fullName,
-          field: describeField(field, file, item.scope, symbols),
+          field: describeField(field, file, scope, symbols),
           fileName: file.sourceName,
         };
         extensions.set(fullName, descriptor);
         fileDescriptors.extensions.set(fullName, descriptor);
       }
-    }
+    });
   }
 
   const fileDescriptors = new Map<string, FileDescriptor>();
@@ -179,7 +185,7 @@ export function compileProtoFilesWithDiagnostics(files: readonly ProtoFile[]): P
 
 function collectFileSymbols(
   file: ProtoFile,
-  symbols: Map<string, SymbolEntry>,
+  symbols: SymbolTable,
   diagnostics: ProtoDiagnostic[],
 ): void {
   const packageName = file.packageName ?? "";
@@ -216,12 +222,37 @@ function collectFileSymbols(
 
 function validateFile(file: ProtoFile, filesByName: ReadonlyMap<string, ProtoFile>, diagnostics: ProtoDiagnostic[]): void {
   validateFeatureOptionScopes(file.options, "file", file, file.span.start, diagnostics);
-  const visibilityOption = lastOption(file.options, "features.default_symbol_visibility");
-  const visibilityMode = identifierValue(visibilityOption?.value);
-  if (visibilityOption !== undefined) {
-    if ((file.edition ?? 0) >= 2024 && visibilityMode === "EXPORT_ALL") {
-      diagnostics.push(issue(file, "invalid-option", "EXPORT_ALL is available before Edition 2024.", visibilityOption.span.start));
+  if (file.packageName !== undefined && namingStyle(file, []) !== "STYLE_LEGACY") {
+    const problem = /[^a-z0-9_.]/.test(file.packageName) ? "should be lower_snake_case"
+      : !/^[a-z]/.test(file.packageName) ? "should begin with a lower case letter"
+        : /_(?:_|\d|\.|$)/.test(file.packageName) ? "contains style violating underscores"
+          : undefined;
+    if (problem !== undefined) {
+      diagnostics.push(issue(file, "invalid-declaration", `Package name ${file.packageName} ${problem} (features.enforce_naming_style = STYLE_LEGACY can be used to opt out of this check).`));
     }
+  }
+  if (file.syntax === "editions") {
+    if (findFeature(file.options, "field_presence") === "LEGACY_REQUIRED") {
+      diagnostics.push(issue(file, "invalid-option", "Required presence can't be specified by default."));
+    }
+    const javaUtf8 = lastOption(file.options, "java_string_check_utf8");
+    if (javaUtf8?.value === true) {
+      diagnostics.push(issue(file, "invalid-option", "File option java_string_check_utf8 is not allowed under editions. Use the (pb.java).utf8_validation feature to control this behavior.", javaUtf8.span.start));
+    }
+  }
+  if (!isLiteFile(file)) {
+    const lite = file.imports.find((item) => {
+      const target = filesByName.get(normalizeFileName(item.path));
+      return target !== undefined && isLiteFile(target);
+    });
+    if (lite !== undefined) {
+      diagnostics.push(issue(file, "invalid-declaration", `Files that do not use optimize_for = LITE_RUNTIME cannot import files which do use this option. This file is not lite, but it imports ${JSON.stringify(lite.path)} which is.`, lite.span.start));
+    }
+  }
+  const importedPaths = new Set<string>();
+  for (const imported of file.imports) {
+    if (importedPaths.has(imported.path)) diagnostics.push(issue(file, "invalid-declaration", `Import ${JSON.stringify(imported.path)} was listed twice.`, imported.span.start));
+    importedPaths.add(imported.path);
   }
   const optionImports = file.imports.filter((item) => item.modifier === "option");
   let sawOptionImport = false;
@@ -246,8 +277,7 @@ function validateFile(file: ProtoFile, filesByName: ReadonlyMap<string, ProtoFil
 function validateMessage(
   message: ProtoMessage,
   entry: SymbolEntry,
-  symbols: ReadonlyMap<string, SymbolEntry>,
-  filesByName: ReadonlyMap<string, ProtoFile>,
+  symbols: SymbolTable,
   diagnostics: ProtoDiagnostic[],
 ): void {
   const fieldNames = new Set<string>();
@@ -278,6 +308,10 @@ function validateMessage(
   }
   if (usesMessageSet && message.fields.length > 0) {
     diagnostics.push(issue(entry.file, "invalid-declaration", `MessageSet ${entry.fullName} cannot have fields, only extensions.`, message.span.start));
+  }
+  const mapEntry = lastOption(message.options, "map_entry");
+  if (mapEntry?.value === true) {
+    diagnostics.push(issue(entry.file, "invalid-option", "map_entry should not be set explicitly. Use map<KeyType, ValueType> instead.", mapEntry.span.start));
   }
   for (const oneof of message.oneofs) {
     addName(oneof.name, oneof.span.start, "Oneof");
@@ -326,21 +360,29 @@ function validateMessage(
       diagnostics.push(issue(entry.file, "invalid-field-number", `Field ${field.name} uses a number reserved for extensions.`, field.span.start));
     }
     validateJsonNameOption(field, entry.file, diagnostics);
-    if (field.oneof !== undefined && (field.label !== "optional" || field.mapKeyType !== undefined || field.group !== undefined)) {
+    if (field.oneof !== undefined && (field.label !== "optional" || field.mapKeyType !== undefined)) {
       diagnostics.push(issue(entry.file, "invalid-declaration", `Oneof member ${field.name} must be a singular field.`, field.span.start));
     }
-    const resolved = resolveSymbol(field.type, entry.fullName, entry.file, symbols);
-    if (!scalarTypes.has(field.type as ScalarType)) {
+    const resolved = symbols.resolveType(field.type, entry.fullName, entry.file);
+    if (!scalarTypes.has(field.type)) {
       if (resolved === undefined) {
         diagnostics.push(issue(entry.file, "unresolved-type", `Unknown field type ${JSON.stringify(field.type)} for ${entry.fullName}.${field.name}.`, field.span.start));
       } else if (resolved.kind === "service") {
         diagnostics.push(issue(entry.file, "unresolved-type", `Field ${field.name} cannot use service ${field.type} as its type.`, field.span.start));
       } else {
-        validateSymbolAccess(resolved, entry.file, field.span.start, filesByName, diagnostics);
+        validateSymbolAccess(resolved, entry.file, field.span.start, symbols, diagnostics);
       }
     }
     validateFieldDefaults(field, entry.file, resolved, diagnostics);
-    validateFieldFeatureApplicability(field, entry.file, resolved, diagnostics);
+    validateFieldFeatureApplicability(field, entry.file, resolved, false, diagnostics);
+    validateFieldOptions(field, entry.file, resolved, false, diagnostics);
+    if (resolved?.kind === "enum" && isClosedEnum(resolved)) {
+      if (entry.file.syntax === "proto3") {
+        diagnostics.push(issue(entry.file, "unresolved-type", `Enum type ${JSON.stringify(resolved.fullName)} is not an open enum, but is used in ${JSON.stringify(entry.fullName)} which is a proto3 message type.`, field.span.start));
+      } else if (field.mapKeyType === undefined && resolvePresence(field, entry.file, { enum: resolved.fullName }) === "implicit" && field.label !== "repeated") {
+        diagnostics.push(issue(entry.file, "invalid-option", "Implicit presence enum fields must always be open.", field.span.start));
+      }
+    }
     const packedOption = field.options.find((option) => option.name === "packed");
     if (packedOption !== undefined && !isBooleanConstant(packedOption.value)) {
       diagnostics.push(issue(entry.file, "invalid-option", `Field option packed on ${field.name} must be a boolean.`, packedOption.span.start));
@@ -349,11 +391,8 @@ function validateMessage(
       diagnostics.push(issue(entry.file, "invalid-option", "Editions use features.repeated_field_encoding instead of packed.", packedOption.span.start));
     }
     if (packedOption !== undefined && entry.file.syntax !== "editions") {
-      const isPackable = field.mapKeyType === undefined
-        && field.label === "repeated"
-        && (packableTypes.has(field.type as ScalarType) || resolved?.kind === "enum");
       // protoc accepts packed=false on any field.
-      if (packedOption.value === true && !isPackable) {
+      if (packedOption.value === true && !isPackable(field, resolved)) {
         diagnostics.push(issue(entry.file, "invalid-option", "The packed option can only be specified for repeated primitive or enum fields.", packedOption.span.start));
       }
     }
@@ -381,7 +420,7 @@ function validateMessage(
     diagnostics.push(issue(entry.file, "invalid-declaration", `Extension ranges are available in Proto2 syntax and Editions.`, message.extensionRanges[0]!.span.start));
   }
   const declarationNumbers = new Map<number, string>();
-  const declarationNames = new Map<string, number>();
+  const declarationNames = new Set<string>();
   for (let index = 0; index < message.extensionRanges.length; index++) {
     const range = message.extensionRanges[index]!;
     if (range.start < 1 || range.end < range.start || range.end > (usesMessageSet ? maxMessageSetExtensionNumber : maxFieldNumber)) {
@@ -401,11 +440,12 @@ function validateMessage(
       const previousNumber = declarationNumbers.get(declaration.number);
       if (previousNumber !== undefined) diagnostics.push(issue(entry.file, "invalid-field-number", `Extension declaration ${declaration.fullName} reuses number ${declaration.number} already declared by ${previousNumber}.`, declarationLocation));
       else declarationNumbers.set(declaration.number, declaration.fullName);
-      const previousName = declarationNames.get(declaration.fullName);
-      if (previousName !== undefined) diagnostics.push(issue(entry.file, "duplicate-symbol", `Extension declaration ${declaration.fullName} appears more than once.`, declarationLocation));
-      else declarationNames.set(declaration.fullName, declaration.number);
-      if (!isQualifiedProtoName(declaration.fullName)) diagnostics.push(issue(entry.file, "invalid-option", `Extension declaration full_name ${JSON.stringify(declaration.fullName)} must be a fully-qualified name with a leading dot.`, declarationLocation));
-      if (!scalarTypes.has(declaration.type as ScalarType) && !isQualifiedProtoName(declaration.type)) {
+      // A reserved declaration may leave out both the name and the type.
+      const isDescribed = !declaration.reserved || declaration.fullName !== "" || declaration.type !== "";
+      if (isDescribed && declarationNames.has(declaration.fullName)) diagnostics.push(issue(entry.file, "duplicate-symbol", `Extension declaration ${declaration.fullName} appears more than once.`, declarationLocation));
+      else declarationNames.add(declaration.fullName);
+      if (isDescribed && !isQualifiedProtoName(declaration.fullName)) diagnostics.push(issue(entry.file, "invalid-option", `Extension declaration full_name ${JSON.stringify(declaration.fullName)} must be a fully-qualified name with a leading dot.`, declarationLocation));
+      if (isDescribed && !scalarTypes.has(declaration.type) && !isQualifiedProtoName(declaration.type)) {
         diagnostics.push(issue(entry.file, "invalid-option", `Extension declaration type ${JSON.stringify(declaration.type)} must be a scalar or fully-qualified type name.`, declarationLocation));
       }
       if (fieldNumbers.has(declaration.number)) diagnostics.push(issue(entry.file, "invalid-field-number", `Extension declaration ${declaration.fullName} uses field number ${declaration.number}, already used by ${entry.fullName}.`, declarationLocation));
@@ -453,7 +493,7 @@ function validateMessage(
 function validateEnum(
   enumType: ProtoEnum,
   entry: SymbolEntry,
-  symbols: ReadonlyMap<string, SymbolEntry>,
+  symbols: SymbolTable,
   diagnostics: ProtoDiagnostic[],
 ): void {
   validateFeatureOptionScopes(enumType.options, "enum", entry.file, enumType.span.start, diagnostics);
@@ -463,8 +503,7 @@ function validateEnum(
   const names = new Set<string>();
   const numbers = new Set<number>();
   const allowAlias = enumType.options.some((option) => option.name === "allow_alias" && option.value === true);
-  const enumTypeOption = findFeature([...entry.file.options, ...enumType.options], "enum_type");
-  const isOpen = entry.file.syntax !== "proto2" && enumTypeOption !== "CLOSED";
+  const isOpen = !isClosedEnum(entry);
   const allowAliasOption = enumType.options.find((option) => option.name === "allow_alias");
   if (allowAliasOption !== undefined && typeof allowAliasOption.value !== "boolean") {
     diagnostics.push(issue(entry.file, "invalid-option", "The allow_alias option must be a boolean.", allowAliasOption.span.start));
@@ -476,7 +515,7 @@ function validateEnum(
   if (isOpen && enumType.values[0]?.number !== 0) {
     diagnostics.push(issue(entry.file, "invalid-declaration", `Open enum ${entry.fullName} must begin with a zero value.`, enumType.values[0]?.span.start ?? enumType.span.start));
   }
-  for (const [index, value] of enumType.values.entries()) {
+  for (const value of enumType.values) {
     validateStyleName(value.name, "enum value", namingStyle(entry.file, [...inheritedOptions, enumType.options, value.options]), entry.file, value.span.start, diagnostics);
     if (names.has(value.name)) diagnostics.push(issue(entry.file, "duplicate-symbol", `Enum value ${JSON.stringify(value.name)} is declared more than once in ${entry.fullName}.`, value.span.start));
     names.add(value.name);
@@ -493,7 +532,14 @@ function validateEnum(
     if (enumType.reservedRanges.some((range) => value.number >= range.start && value.number <= range.end)) {
       diagnostics.push(issue(entry.file, "invalid-field-number", `Enum value ${value.name} uses a reserved number.`, value.span.start));
     }
-    if (index === 0 && isOpen && value.number !== 0) continue;
+  }
+  if (entry.file.isFromDescriptor !== true) {
+    if (allowAliasOption?.value === false) {
+      diagnostics.push(issue(entry.file, "invalid-option", `${JSON.stringify(enumType.name)} declares 'option allow_alias = false;' which has no effect. Please remove the declaration.`, allowAliasOption.span.start));
+    } else if (allowAlias && numbers.size === enumType.values.length) {
+      diagnostics.push(issue(entry.file, "invalid-option", `${JSON.stringify(enumType.name)} declares support for enum aliases but no enum values share field numbers. Please remove the unnecessary 'option allow_alias = true;' declaration.`, allowAliasOption!.span.start));
+    }
+    validateEnumPrefixes(enumType, entry.file, diagnostics);
   }
   for (const range of enumType.reservedRanges) {
     if (range.end < range.start || range.start < -2_147_483_648 || range.end > 2_147_483_647) {
@@ -505,11 +551,64 @@ function validateEnum(
   }
 }
 
+/** Values must stay distinct when a generator removes the enum name from them. */
+function validateEnumPrefixes(enumType: ProtoEnum, file: ProtoFile, diagnostics: ProtoDiagnostic[]): void {
+  const prefix = enumType.name.replaceAll("_", "").toLowerCase();
+  const values = new Map<string, ProtoEnum["values"][number]>();
+  const isWarning = file.syntax === "proto2" && allowsLegacyJsonConflicts(enumType.options);
+  for (const value of enumType.values) {
+    let index = 0;
+    let matched = 0;
+    for (; index < value.name.length && matched < prefix.length; index++) {
+      if (value.name[index] === "_") continue;
+      if (value.name[index]!.toLowerCase() !== prefix[matched]) break;
+      matched++;
+    }
+    const rest = matched === prefix.length ? value.name.slice(index).replace(/^_+/, "") : "";
+    const key = (rest === "" ? value.name : rest).split("_").map((part) => part.slice(0, 1).toUpperCase() + part.slice(1).toLowerCase()).join("");
+    const previous = values.get(key);
+    if (previous === undefined) values.set(key, value);
+    else if (previous.name !== value.name && previous.number !== value.number) {
+      diagnostics.push(issue(file, "duplicate-symbol", `Enum name ${value.name} has the same name as ${previous.name} if you ignore case and strip out the enum name prefix (if any). (If you are using allow_alias, please assign the same number to each enum value name.)`, value.span.start, isWarning ? "warning" : "error"));
+    }
+  }
+}
+
+function allowsLegacyJsonConflicts(options: readonly ProtoOption[]): boolean {
+  return lastOption(options, "deprecated_legacy_json_field_conflicts")?.value === true;
+}
+
+function validateImportCycles(filesByName: ReadonlyMap<string, ProtoFile>, diagnostics: ProtoDiagnostic[]): void {
+  const done = new Set<ProtoFile>();
+  for (const root of filesByName.values()) {
+    const path: { readonly file: ProtoFile; next: number }[] = done.has(root) ? [] : [{ file: root, next: 0 }];
+    const active = new Set([root]);
+    while (path.length > 0) {
+      const current = path.at(-1)!;
+      const imported = current.file.imports[current.next++];
+      if (imported === undefined) {
+        path.pop();
+        active.delete(current.file);
+        done.add(current.file);
+        continue;
+      }
+      const target = filesByName.get(normalizeFileName(imported.path));
+      if (target === undefined || done.has(target)) continue;
+      if (active.has(target)) {
+        const names = path.slice(path.findIndex((item) => item.file === target)).map((item) => item.file.sourceName);
+        diagnostics.push(issue(current.file, "invalid-declaration", `File recursively imports itself: ${[...names, target.sourceName].join(" -> ")}`, imported.span.start));
+        continue;
+      }
+      active.add(target);
+      path.push({ file: target, next: 0 });
+    }
+  }
+}
+
 function validateService(
   service: ProtoService,
   entry: SymbolEntry,
-  symbols: ReadonlyMap<string, SymbolEntry>,
-  filesByName: ReadonlyMap<string, ProtoFile>,
+  symbols: SymbolTable,
   diagnostics: ProtoDiagnostic[],
 ): void {
   validateFeatureOptionScopes(service.options, "service", entry.file, service.span.start, diagnostics);
@@ -521,11 +620,11 @@ function validateService(
     if (methodNames.has(method.name)) diagnostics.push(issue(entry.file, "duplicate-symbol", `RPC method ${JSON.stringify(method.name)} is declared more than once in ${entry.fullName}.`, method.span.start));
     methodNames.add(method.name);
     for (const type of [method.inputType, method.outputType]) {
-      const resolved = resolveSymbol(type, entry.parentName, entry.file, symbols);
+      const resolved = symbols.resolveType(type, entry.parentName, entry.file);
       if (resolved === undefined || resolved.kind !== "message") {
         diagnostics.push(issue(entry.file, "unresolved-type", `RPC ${method.name} references unknown message type ${JSON.stringify(type)}.`, method.span.start));
       } else {
-        validateSymbolAccess(resolved, entry.file, method.span.start, filesByName, diagnostics);
+        validateSymbolAccess(resolved, entry.file, method.span.start, symbols, diagnostics);
       }
     }
   }
@@ -534,7 +633,7 @@ function validateService(
 function describeMessage(
   message: ProtoMessage,
   entry: SymbolEntry,
-  symbols: ReadonlyMap<string, SymbolEntry>,
+  symbols: SymbolTable,
 ): MessageDescriptor {
   const describedFields = message.fields.map((field) => describeField(field, entry.file, entry.fullName, symbols));
   const propertyNames = resolveMessagePropertyNames(describedFields, message.oneofs.map((oneof) => oneof.name));
@@ -604,11 +703,11 @@ function describeField(
   field: ProtoField,
   file: ProtoFile,
   scope: string,
-  symbols: ReadonlyMap<string, SymbolEntry>,
+  symbols: SymbolTable,
 ): FieldDescriptor {
-  const target = scalarTypes.has(field.type as ScalarType)
+  const target = scalarTypes.has(field.type)
     ? field.type as ScalarType
-    : resolveSymbol(field.type, scope, file, symbols)!;
+    : symbols.resolveType(field.type, scope, file)!;
   const type: FieldType = typeof target === "string"
     ? target as ScalarType
     : target.kind === "enum"
@@ -693,21 +792,21 @@ function describeEnum(enumType: ProtoEnum, entry: SymbolEntry): EnumDescriptor {
     jsonNameByNumber,
     numberByJsonName,
     allowAlias: enumType.options.some((option) => option.name === "allow_alias" && option.value === true),
-    open: entry.file.syntax !== "proto2" && findFeature([...entry.file.options, ...enumType.options], "enum_type") !== "CLOSED",
+    open: !isClosedEnum(entry),
   };
 }
 
 function describeService(
   service: ProtoService,
   entry: SymbolEntry,
-  _symbols: ReadonlyMap<string, SymbolEntry>,
+  symbols: SymbolTable,
 ): ServiceDescriptor {
   return {
     fullName: entry.fullName,
     methods: service.methods.map((method) => ({
       name: method.name,
-      inputType: resolveSymbol(method.inputType, entry.parentName, entry.file, _symbols)!.fullName,
-      outputType: resolveSymbol(method.outputType, entry.parentName, entry.file, _symbols)!.fullName,
+      inputType: symbols.resolveType(method.inputType, entry.parentName, entry.file)!.fullName,
+      outputType: symbols.resolveType(method.outputType, entry.parentName, entry.file)!.fullName,
       clientStreaming: method.clientStreaming,
       serverStreaming: method.serverStreaming,
       options: method.options,
@@ -825,6 +924,7 @@ function validateFieldFeatureApplicability(
   field: ProtoField,
   file: ProtoFile,
   resolved: SymbolEntry | undefined,
+  isExtension: boolean,
   diagnostics: ProtoDiagnostic[],
 ): void {
   const fieldPresence = lastOption(field.options, "features.field_presence");
@@ -835,12 +935,16 @@ function validateFieldFeatureApplicability(
       diagnostics.push(issue(file, "invalid-option", "Oneof fields can't specify field presence.", fieldPresence.span.start));
     } else if (identifierValue(fieldPresence.value) === "IMPLICIT" && field.mapKeyType === undefined && resolved?.kind === "message") {
       diagnostics.push(issue(file, "invalid-option", "Message fields can't specify implicit presence.", fieldPresence.span.start));
+    } else if (isExtension && identifierValue(fieldPresence.value) !== "LEGACY_REQUIRED") {
+      diagnostics.push(issue(file, "invalid-option", "Extensions can't specify field presence.", fieldPresence.span.start));
     }
   }
 
   const repeatedEncoding = lastOption(field.options, "features.repeated_field_encoding");
   if (repeatedEncoding !== undefined && field.label !== "repeated") {
     diagnostics.push(issue(file, "invalid-option", "Only repeated fields can specify repeated field encoding.", repeatedEncoding.span.start));
+  } else if (identifierValue(repeatedEncoding?.value) === "PACKED" && !isPackable(field, resolved)) {
+    diagnostics.push(issue(file, "invalid-option", "Only repeated primitive fields can specify PACKED repeated field encoding.", repeatedEncoding!.span.start));
   }
 
   const messageEncoding = lastOption(field.options, "features.message_encoding");
@@ -850,9 +954,40 @@ function validateFieldFeatureApplicability(
   }
 
   const utf8Validation = lastOption(field.options, "features.utf8_validation");
-  if (utf8Validation !== undefined && field.type !== "string") {
+  if (utf8Validation !== undefined && field.type !== "string" && field.mapKeyType !== "string") {
     diagnostics.push(issue(file, "invalid-option", "Only string fields can specify UTF-8 validation.", utf8Validation.span.start));
   }
+}
+
+function isPackable(field: ProtoField, resolved: SymbolEntry | undefined): boolean {
+  return field.mapKeyType === undefined && field.label === "repeated" && (packableTypes.has(field.type) || resolved?.kind === "enum");
+}
+
+const wideIntegerTypes: ReadonlySet<string> = new Set(["int64", "uint64", "sint64", "fixed64", "sfixed64"]);
+
+function validateFieldOptions(
+  field: ProtoField,
+  file: ProtoFile,
+  resolved: SymbolEntry | undefined,
+  isExtension: boolean,
+  diagnostics: ProtoDiagnostic[],
+): void {
+  for (const option of field.options) {
+    let message: string | undefined;
+    if ((option.name === "lazy" || option.name === "unverified_lazy") && option.value === true) {
+      if (field.mapKeyType !== undefined || field.group !== undefined || resolved?.kind !== "message") message = "[lazy = true] can only be specified for submessage fields.";
+      else if (isExtension && option.name === "unverified_lazy") message = "Extensions cannot be marked as unverified_lazy.";
+    } else if (option.name === "jstype" && identifierValue(option.value) !== "JS_NORMAL" && (field.mapKeyType !== undefined || !wideIntegerTypes.has(field.type))) {
+      message = "jstype is only allowed on int64, uint64, sint64, fixed64 or sfixed64 fields.";
+    } else if (option.name === "ctype" && (file.edition ?? 0) >= 2024) {
+      message = "ctype option is not allowed under edition 2024 and beyond. Use the feature string_type = VIEW|CORD|STRING|... instead.";
+    }
+    if (message !== undefined) diagnostics.push(issue(file, "invalid-option", message, option.span.start));
+  }
+}
+
+function isLiteFile(file: ProtoFile): boolean {
+  return identifierValue(lastOption(file.options, "optimize_for")?.value) === "LITE_RUNTIME";
 }
 
 function validateJsonNameOption(field: ProtoField, file: ProtoFile, diagnostics: ProtoDiagnostic[]): void {
@@ -881,24 +1016,32 @@ function validateJsonFieldNames(
     if (configured !== undefined) jsonFormat = configured;
   }
 
-  const names = new Map<string, { field: ProtoField; custom: boolean }>();
-  for (const field of message.fields) {
-    const jsonOption = lastOption(field.options, "json_name");
-    const jsonName = typeof jsonOption?.value === "string" ? jsonOption.value : toJsonName(field.name);
-    const previous = names.get(jsonName);
-    if (previous !== undefined) {
-      const severity = jsonFormat === "ALLOW" ? "error" : "warning";
-      const currentKind = jsonOption === undefined ? "default" : "custom";
-      const previousKind = previous.custom ? "custom" : "default";
+  if (allowsLegacyJsonConflicts(message.options)) return;
+  // Field masks use the default names, so these must be unique as well.
+  for (const useCustomNames of [false, true]) {
+    const names = new Map<string, { field: ProtoField; isCustom: boolean }>();
+    for (const field of message.fields) {
+      const defaultName = toJsonName(field.name);
+      const customName = lastOption(field.options, "json_name")?.value;
+      const isCustom = useCustomNames && typeof customName === "string" && customName !== defaultName;
+      const jsonName = isCustom ? customName : defaultName;
+      if (isCustom && jsonName.startsWith("[") && jsonName.endsWith("]")) {
+        diagnostics.push(issue(entry.file, "invalid-option", `The custom JSON name of field ${JSON.stringify(field.name)} (${JSON.stringify(jsonName)}) is invalid: JSON names may not start with '[' and end with ']'.`, field.span.start));
+        continue;
+      }
+      const previous = names.get(jsonName);
+      if (previous === undefined) {
+        names.set(jsonName, { field, isCustom });
+        continue;
+      }
+      if (useCustomNames && !isCustom && !previous.isCustom) continue;
       diagnostics.push(issue(
         entry.file,
         "invalid-option",
-        `The ${currentKind} JSON name of field ${JSON.stringify(field.name)} (${JSON.stringify(jsonName)}) conflicts with the ${previousKind} JSON name of field ${JSON.stringify(previous.field.name)}.`,
+        `The ${isCustom ? "custom" : "default"} JSON name of field ${JSON.stringify(field.name)} (${JSON.stringify(jsonName)}) conflicts with the ${previous.isCustom ? "custom" : "default"} JSON name of field ${JSON.stringify(previous.field.name)}.`,
         field.span.start,
-        severity,
+        jsonFormat === "ALLOW" || (isCustom && previous.isCustom) ? "error" : "warning",
       ));
-    } else {
-      names.set(jsonName, { field, custom: jsonOption !== undefined });
     }
   }
 }
@@ -909,7 +1052,7 @@ function isCustomFeatureName(feature: string): boolean {
 
 function ancestorMessageOptions(
   entry: SymbolEntry,
-  symbols: ReadonlyMap<string, SymbolEntry>,
+  symbols: SymbolTable,
 ): readonly (readonly ProtoOption[])[] {
   const parents: (readonly ProtoOption[])[] = [];
   let parentName = entry.parentName;
@@ -922,7 +1065,7 @@ function ancestorMessageOptions(
   return parents;
 }
 
-function messageScopeOptions(scope: string, symbols: ReadonlyMap<string, SymbolEntry>): readonly (readonly ProtoOption[])[] {
+function messageScopeOptions(scope: string, symbols: SymbolTable): readonly (readonly ProtoOption[])[] {
   const entry = symbols.get(scope);
   if (entry === undefined || entry.kind !== "message") return [];
   return [...ancestorMessageOptions(entry, symbols), (entry.declaration as ProtoMessage).options];
@@ -1044,7 +1187,7 @@ function validateFieldDefaults(
       continue;
     }
 
-    if (scalarTypes.has(field.type as ScalarType)) {
+    if (scalarTypes.has(field.type)) {
       const type = field.type as ScalarType;
       const value = option.value;
       if (type === "bool") {
@@ -1069,6 +1212,11 @@ function validateFieldDefaults(
         }
       } else {
         const integer = integerDefaultValue(option);
+        // The parser turns integers beyond 64 bits into numbers.
+        if (integer === undefined && typeof value === "number" && Number.isInteger(value) && Math.abs(value) >= 2 ** 63) {
+          diagnostics.push(issue(file, "invalid-option", `Default value for ${type} field ${field.name} is outside the permitted range.`, option.span.start));
+          continue;
+        }
         if (integer === undefined) {
           diagnostics.push(issue(file, "invalid-option", `Default value for ${type} field ${field.name} must be an integer.`, option.span.start));
           continue;
@@ -1170,7 +1318,8 @@ function isQualifiedProtoName(value: string): boolean {
   return parts.length > 0 && parts.every((part) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(part));
 }
 
-function toJsonName(name: string): string {
+/** The JSON name that protoc gives a field without a `json_name` option. */
+export function toJsonName(name: string): string {
   let result = "";
   let uppercaseNext = false;
   for (const character of name) {
@@ -1184,41 +1333,19 @@ function toJsonName(name: string): string {
   return result;
 }
 
-function resolveSymbol(
-  name: string,
-  currentScope: string,
-  file: ProtoFile,
-  symbols: ReadonlyMap<string, SymbolEntry>,
-): SymbolEntry | undefined {
-  if (name.startsWith(".")) return symbols.get(name.slice(1));
-  let scope = currentScope;
-  while (scope.length > 0) {
-    const candidate = symbols.get(`${scope}.${name}`);
-    if (candidate !== undefined) return candidate;
-    const separator = scope.lastIndexOf(".");
-    scope = separator < 0 ? "" : scope.slice(0, separator);
-  }
-  if (file.packageName !== undefined) {
-    const candidate = symbols.get(`${file.packageName}.${name}`);
-    if (candidate !== undefined) return candidate;
-  }
-  return symbols.get(name);
-}
-
 function validateSymbolAccess(
   target: SymbolEntry,
   fromFile: ProtoFile,
   location: typeof fromFile.span.start,
-  filesByName: ReadonlyMap<string, ProtoFile>,
+  symbols: SymbolTable,
   diagnostics: ProtoDiagnostic[],
 ): void {
-  if (target.file.sourceName === fromFile.sourceName) return;
+  if (target.file === fromFile) return;
   if (target.kind !== "service" && !isExported(target)) {
     diagnostics.push(issue(fromFile, "unresolved-type", `Symbol ${target.fullName} is local to ${target.file.sourceName}.`, location));
     return;
   }
-  const importedFiles = visibleImportFiles(fromFile, filesByName);
-  if (!importedFiles.has(normalizeFileName(target.file.sourceName))) {
+  if (!symbols.isVisible(target.file, fromFile)) {
     diagnostics.push(issue(fromFile, "unresolved-type", `File ${target.file.sourceName} must be imported before using ${target.fullName}.`, location));
   }
 }
@@ -1242,54 +1369,15 @@ function fileVisibilityMode(file: ProtoFile): string {
   return "EXPORT_ALL";
 }
 
-function visibleImportFiles(file: ProtoFile, filesByName: ReadonlyMap<string, ProtoFile>): Set<string> {
-  const visible = new Set<string>();
-  const visitedPublicImports = new Set<string>();
-  const pending: ProtoFile[] = [];
-  for (const imported of file.imports) {
-    if (imported.modifier === "option") continue;
-    const path = normalizeFileName(imported.path);
-    visible.add(path);
-    const dependency = filesByName.get(path);
-    if (dependency !== undefined) pending.push(dependency);
-  }
-  while (pending.length > 0) {
-    const importedFile = pending.pop()!;
-    const importedName = normalizeFileName(importedFile.sourceName);
-    if (visitedPublicImports.has(importedName)) continue;
-    visitedPublicImports.add(importedName);
-    for (const dependency of importedFile.imports) {
-      if (dependency.modifier !== "public") continue;
-      const path = normalizeFileName(dependency.path);
-      visible.add(path);
-      const publicFile = filesByName.get(path);
-      if (publicFile !== undefined) pending.push(publicFile);
-    }
-  }
-  return visible;
-}
-
-function normalizeFileName(name: string): string {
-  const parts: string[] = [];
-  for (const part of name.replaceAll("\\", "/").split("/")) {
-    if (part === "" || part === ".") continue;
-    if (part === "..") parts.pop();
-    else parts.push(part);
-  }
-  return parts.join("/");
-}
-
 function validateExtensions(
-  declarations: readonly ProtoDeclaration[],
   file: ProtoFile,
-  symbols: ReadonlyMap<string, SymbolEntry>,
-  filesByName: ReadonlyMap<string, ProtoFile>,
+  symbols: SymbolTable,
   diagnostics: ProtoDiagnostic[],
   extensionNames: Map<string, string>,
   extensionNumbers: Map<string, string>,
 ): void {
-  const check = (extension: ProtoDeclaration & { kind: "extend" }, scope: string): void => {
-    const target = resolveSymbol(extension.extendee, scope, file, symbols);
+  const check = (extension: ProtoExtend, scope: string): void => {
+    const target = symbols.resolveType(extension.extendee, scope, file);
     if (file.syntax === "proto3" && (target === undefined || !descriptorOptionMessages.has(target.fullName))) {
       diagnostics.push(issue(file, "invalid-declaration", "Proto3 extensions may only define custom options.", extension.span.start));
     }
@@ -1297,7 +1385,10 @@ function validateExtensions(
       diagnostics.push(issue(file, "unresolved-type", `Unknown extension target ${JSON.stringify(extension.extendee)}.`, extension.span.start));
       return;
     }
-    validateSymbolAccess(target, file, extension.span.start, filesByName, diagnostics);
+    validateSymbolAccess(target, file, extension.span.start, symbols, diagnostics);
+    if (isLiteFile(file) && !isLiteFile(target.file)) {
+      diagnostics.push(issue(file, "invalid-declaration", "Extensions to non-lite types can only be declared in non-lite files.", extension.span.start));
+    }
     const message = target.declaration as ProtoMessage;
     const usesMessageSet = messageSetWireFormat(message);
     const maxExtensionNumber = usesMessageSet ? maxMessageSetExtensionNumber : maxFieldNumber;
@@ -1309,20 +1400,22 @@ function validateExtensions(
       }
       validateFeatureOptionScopes(field.options, "field", file, field.span.start, diagnostics);
       validateJsonNameOption(field, file, diagnostics);
+      const jsonNameOption = lastOption(field.options, "json_name");
+      if (file.isFromDescriptor !== true && jsonNameOption !== undefined) {
+        diagnostics.push(issue(file, "invalid-option", "option json_name is not allowed on extension fields.", jsonNameOption.span.start));
+      }
       const extensionRange = message.extensionRanges.find((range) => field.number >= range.start && field.number <= range.end);
       const fieldNameStyle = namingStyle(file, [...lexicalOptions, extensionRange?.options ?? [], field.options]);
       validateStyleName(field.name, "field", fieldNameStyle, file, field.span.start, diagnostics);
-      const extensionValueType = scalarTypes.has(field.type as ScalarType)
+      const extensionValueType = scalarTypes.has(field.type)
         ? undefined
-        : resolveSymbol(field.type, scope, file, symbols);
+        : symbols.resolveType(field.type, scope, file);
       validateFieldDefaults(field, file, extensionValueType, diagnostics);
-      validateFieldFeatureApplicability(field, file, extensionValueType, diagnostics);
+      validateFieldFeatureApplicability(field, file, extensionValueType, true, diagnostics);
+      validateFieldOptions(field, file, extensionValueType, true, diagnostics);
       const packedOption = lastOption(field.options, "packed");
       if (packedOption !== undefined && file.syntax !== "editions") {
-        const isPackable = field.mapKeyType === undefined
-          && field.label === "repeated"
-          && (packableTypes.has(field.type as ScalarType) || extensionValueType?.kind === "enum");
-        if (packedOption.value === true && !isPackable) {
+        if (packedOption.value === true && !isPackable(field, extensionValueType)) {
           diagnostics.push(issue(file, "invalid-option", "The packed option can only be specified for repeated primitive or enum fields.", packedOption.span.start));
         }
       }
@@ -1365,15 +1458,18 @@ function validateExtensions(
         diagnostics.push(issue(file, "invalid-field-number", `Extension field ${field.name} requires a declaration in ${target.fullName}.`, field.span.start));
       }
       if (declaration !== undefined) {
-        if (declaration.reserved) diagnostics.push(issue(file, "invalid-field-number", `Extension field ${field.name} uses number ${field.number}, which is reserved by ${target.fullName}.`, field.span.start));
+        if (declaration.reserved) {
+          diagnostics.push(issue(file, "invalid-field-number", `Extension field ${field.name} uses number ${field.number}, which is reserved by ${target.fullName}.`, field.span.start));
+          continue;
+        }
         if (declaration.fullName !== `.${extensionName}`) {
           diagnostics.push(issue(file, "invalid-declaration", `Extension ${extensionName} does not match declaration ${declaration.fullName} for number ${field.number}.`, field.span.start));
         }
-        const extensionType = scalarTypes.has(field.type as ScalarType)
+        const extensionType = scalarTypes.has(field.type)
           ? field.type
-          : resolveSymbol(field.type, scope, file, symbols)?.fullName;
+          : symbols.resolveType(field.type, scope, file)?.fullName;
         if (extensionType !== undefined) {
-          const declaredType = scalarTypes.has(declaration.type as ScalarType) ? declaration.type : declaration.type.slice(1);
+          const declaredType = scalarTypes.has(declaration.type) ? declaration.type : declaration.type.slice(1);
           if (declaredType !== extensionType) diagnostics.push(issue(file, "invalid-declaration", `Extension ${extensionName} has type ${extensionType}, but its declaration specifies ${declaration.type}.`, field.span.start));
         }
         if (declaration.repeated !== (field.label === "repeated")) {
@@ -1383,62 +1479,22 @@ function validateExtensions(
       if (message.fields.some((candidate) => candidate.number === field.number)) {
         diagnostics.push(issue(file, "invalid-field-number", `Extension field ${field.name} reuses a number declared by ${target.fullName}.`, field.span.start));
       }
-      if (!scalarTypes.has(field.type as ScalarType)) {
-        const valueType = resolveSymbol(field.type, scope, file, symbols);
+      if (!scalarTypes.has(field.type)) {
+        const valueType = symbols.resolveType(field.type, scope, file);
         if (valueType === undefined || valueType.kind === "service") {
           diagnostics.push(issue(file, "unresolved-type", `Unknown extension field type ${JSON.stringify(field.type)}.`, field.span.start));
         } else {
-          validateSymbolAccess(valueType, file, field.span.start, filesByName, diagnostics);
+          validateSymbolAccess(valueType, file, field.span.start, symbols, diagnostics);
         }
       }
     }
   };
 
-  const walk = (items: readonly ProtoDeclaration[], scope: string): void => {
-    for (const declaration of items) {
-      if (declaration.kind === "extend") {
-        check(declaration, scope);
-        walk(declaration.groups ?? [], scope);
-      }
-      else if (declaration.kind === "message") {
-        const messageScope = joinName(scope, declaration.name);
-        for (const extension of declaration.extends) {
-          check(extension, messageScope);
-          walk(extension.groups ?? [], messageScope);
-        }
-        walk(declaration.messages, messageScope);
-      }
-    }
-  };
-  walk(declarations, file.packageName ?? "");
+  visitExtends(file.declarations, file.packageName ?? "", check);
 }
 
 function messageSetWireFormat(message: ProtoMessage): boolean {
   return lastOption(message.options, "message_set_wire_format")?.value === true;
-}
-
-function collectExtensions(
-  declarations: readonly ProtoDeclaration[],
-  scope: string,
-): readonly { readonly extension: ProtoExtend; readonly scope: string }[] {
-  const result: { extension: ProtoExtend; scope: string }[] = [];
-  const walk = (items: readonly ProtoDeclaration[], currentScope: string): void => {
-    for (const declaration of items) {
-      if (declaration.kind === "extend") {
-        result.push({ extension: declaration, scope: currentScope });
-        walk(declaration.groups ?? [], currentScope);
-      } else if (declaration.kind === "message") {
-        const messageScope = joinName(currentScope, declaration.name);
-        for (const extension of declaration.extends) {
-          result.push({ extension, scope: messageScope });
-          walk(extension.groups ?? [], messageScope);
-        }
-        walk(declaration.messages, messageScope);
-      }
-    }
-  };
-  walk(declarations, scope);
-  return result;
 }
 
 function getFileDescriptors(
@@ -1463,8 +1519,8 @@ function getFileDescriptors(
   return descriptors;
 }
 
-function joinName(scope: string, name: string): string {
-  return scope.length === 0 ? name : `${scope}.${name}`;
+function locationKey({ location }: ProtoDiagnostic): string {
+  return `${location.source}:${location.line}:${location.column}`;
 }
 
 function issue(

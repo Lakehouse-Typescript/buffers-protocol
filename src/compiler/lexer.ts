@@ -199,6 +199,7 @@ export class ProtoLexer {
       if (char === "\n" || char === "\r") {
         throw new ProtoDiagnostic("unterminated-string", "A string literal cannot contain a raw newline.", location);
       }
+      if (char === "\0") throw new ProtoDiagnostic("unterminated-string", "Unexpected end of string.", location);
       if (char !== "\\") {
         let rawCharacter = char;
         this.advance();

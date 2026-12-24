@@ -64,6 +64,11 @@ export interface ProtoFile {
   readonly options: readonly ProtoOption[];
   readonly declarations: readonly ProtoDeclaration[];
   readonly span: SourceSpan;
+  /**
+   * Set for a file made from a `FileDescriptorProto`. Another compiler has
+   * checked it, and its options no longer have their source names.
+   */
+  readonly isFromDescriptor?: boolean;
 }
 
 export type ProtoDeclaration =

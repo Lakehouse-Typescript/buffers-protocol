@@ -15,7 +15,7 @@ const schema = compileProtoFiles([parseProto(`syntax = "proto3";
 
 const descriptor = schema.messages.get("Scalars");
 // Keep the field descriptors and defaults while selecting the general decoder.
-const general = { ...descriptor, syntax: "proto2" };
+const general = { ...descriptor, syntax: 'proto2', extensionRanges: [{ start: 536870911, end: 536870911 }] };
 
 function outcome(message, bytes, options) {
   try {

@@ -148,8 +148,8 @@ test("omits source-retained extension declarations from runtime descriptors by d
   ].join("\n");
   const schema = compileProtoFiles([parseProto(source, "container.proto")]);
   const defaultOutput = generateTypeScript(schema, { files: ["container.proto"] })[0].content;
-  assert.doesNotMatch(defaultOutput, /"verification": "declaration"/);
-  assert.doesNotMatch(defaultOutput, /"declarations": \[/);
+  assert.doesNotMatch(defaultOutput, /verification/);
+  assert.doesNotMatch(defaultOutput, /declarations/);
 
   const sourceOutput = generateTypeScript(schema, {
     files: ["container.proto"],

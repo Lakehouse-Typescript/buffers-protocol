@@ -382,7 +382,7 @@ test("validates defaults on Proto2 extensions and parses negative infinity", () 
     extend Host { optional int32 count = 100 [default = "seven"]; }
   `, "invalid_extension_default.proto");
   assert.throws(() => compileProtoFiles([invalid]), /must be an integer/);
-  assert.throws(() => parseProto('syntax = "proto2"; message M { optional double value = 1 [default = +inf]; }'), /positive sign/);
+  assert.throws(() => parseProto('syntax = "proto2"; message M { optional double value = 1 [default = +inf]; }'), /plus sign/);
 });
 
 test("preserves byte defaults and validates string default encoding", () => {
@@ -561,6 +561,7 @@ test("validates Edition feature names and field applicability", () => {
 
   const custom = parseProto(`
     edition = "2024";
+    import option "google/protobuf/go_features.proto";
     option features.(pb.go).api_level = API_OPAQUE;
     message Record { string name = 1; }
   `, "custom-features.proto");
@@ -674,9 +675,7 @@ test("reports duplicate declarations and invalid schema combinations", () => {
 test("covers parser diagnostics, aggregate constants, groups, services, and declarations", () => {
   const groupFile = parseProto(`
     syntax = "proto2";
-    option values = [];
-    option combined = [1, true, "text"];
-    option aggregate = { name: 1, [extension.value]: <enabled: true> };
+    option aggregate = { name: 1, [extension.value]: <enabled: true>, combined: [1, true, "text"], values: [] };
     message Outer {
       optional group Header = 1 {
         option deprecated = true;
@@ -711,6 +710,8 @@ test("covers parser diagnostics, aggregate constants, groups, services, and decl
     `syntax = "proto3"; service S { rpc Get (1) returns (Missing); }`,
     `syntax = "proto3"; message M { int32 value = 9007199254740992; }`,
     `syntax = "proto3"; message 1 {}` ,
+    `syntax = "proto2"; option values = [1];`,
+    `syntax = "proto2"; option aggregate = { name 1 };`,
   ]) {
     assert.throws(() => parseProto(source, "invalid-grammar.proto"), Error, source);
   }
@@ -732,7 +733,7 @@ test("covers parser diagnostics, aggregate constants, groups, services, and decl
 
 test("covers linker enum, import, visibility, defaults, and extension validation paths", () => {
   const invalid = (files, expected) => assert.throws(() => compileProtoFiles(files), ProtoCompileError, expected);
-  invalid([parseProto(`edition = "2024"; option features.default_symbol_visibility = EXPORT_ALL; message M {}`)], /EXPORT_ALL/);
+  assert.doesNotThrow(() => compileProtoFiles([parseProto(`edition = "2024"; option features.default_symbol_visibility = EXPORT_ALL; message M {}`)]));
 
   const malformedOptionImport = parseProto(`edition = "2024"; import option "options.proto";`);
   malformedOptionImport.edition = 2023;

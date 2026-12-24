@@ -637,7 +637,6 @@ test("rejects malformed wire input and enforces byte and recursion limits", () =
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x0c)), /Unexpected end-group/);
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x13, 0x1c)), /Unexpected end-group/);
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x13)), /was not terminated/);
-  assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x30, 1)), /uses wire type 0; expected 2/);
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x32, 5, 1)), /extends past the end/);
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x3d, 1, 2)), /Truncated fixed32/);
   assert.throws(() => decodeMessage(descriptors, "Node", join(Uint8Array.of(0x20), new Uint8Array(9).fill(0x80), Uint8Array.of(2))), /exceeds 64 bits/);
@@ -647,8 +646,6 @@ test("rejects malformed wire input and enforces byte and recursion limits", () =
   const strictText = schema("syntax = \"proto3\"; message Text { string value = 1; }");
   assert.throws(() => decodeMessage(strictText, "Text", Uint8Array.of(0x0a, 1, 0xff)), /invalid UTF-8/);
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x22, 1, 0x80)), /Truncated Protocol Buffers input/);
-  assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x2a, 2, 0x08, 1)), /Map key uses an invalid wire type/);
-  assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x2a, 3, 0x0a, 0, 0x15)), /Map value uses an invalid wire type/);
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x2a, 1, 0x0c)), /unexpected end-group/);
   assert.throws(() => decodeMessage(descriptors, "Node", join(Uint8Array.of(0x32), rawVarint(BigInt(Number.MAX_SAFE_INTEGER) + 1n))), /Length-delimited field is too large/);
   assert.throws(() => decodeMessage(descriptors, "Node", Uint8Array.of(0x4b, 0x54)), /Mismatched end-group/);
@@ -919,7 +916,7 @@ test("copies and validates extension storage, packed enums, and default map entr
 
   const defaultEntry = decodeMessage(descriptors, "ext.Maps", Uint8Array.of(0x0a, 0));
   assert.equal(defaultEntry.values[""], 0);
-  assert.deepEqual(encodeMessage(descriptors, "ext.Maps", { values: { "": 0 } }), Uint8Array.of(0x0a, 0));
+  assert.deepEqual(encodeMessage(descriptors, "ext.Maps", { values: { "": 0 } }), Uint8Array.of(0x0a, 4, 0x0a, 0, 0x10, 0));
 });
 
 test("covers extension defaults, merging, unpacked values, and malformed descriptors", () => {

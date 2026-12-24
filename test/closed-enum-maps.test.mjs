@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compileProtoFiles, decodeMessage, encodeMessage, parseProto, unknownFieldsSymbol, WireFormatError } from '../dist/index.js';
+import { compileProtoFiles, decodeMessage, encodeMessage, parseProto, unknownFieldsSymbol } from '../dist/index.js';
 
 function schema(header) {
   return compileProtoFiles([parseProto(`${header}
@@ -27,7 +27,8 @@ test('closed enum maps preserve entire unknown entries', () => {
     const withoutUnknown = decodeMessage(descriptors, 'Root', bytes, { preserveUnknownFields: false });
     assert.deepEqual(Object.entries(withoutUnknown.states), [['a', 1], ['d', 0]]);
     assert.equal(withoutUnknown[unknownFieldsSymbol], undefined);
-    assert.throws(() => decodeMessage(descriptors, 'Root', Uint8Array.of(10, 2, 18, 0)), WireFormatError);
+    // A value with another wire type does not count as the value of the entry.
+    assert.deepEqual(Object.entries(decodeMessage(descriptors, 'Root', Uint8Array.of(10, 2, 18, 0)).states), [['', 0]]);
   }
 });
 
