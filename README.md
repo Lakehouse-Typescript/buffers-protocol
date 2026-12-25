@@ -243,6 +243,25 @@ value against the input columns. For fixed-length batches, refill the arrays
 after the synchronous encoder returns. For a shorter final batch, resize
 each array to the current row count before encoding.
 
+## Report compiler errors
+
+`parseProto` handles syntax first. For parsed files, use `compileProtoFiles` to throw on linking errors, or `tryCompileProtoFiles` to display the same diagnostics in an editor. A successful result includes the schema and warnings.
+
+```ts
+import { compileProtoFiles, parseProto, ProtoCompileError, tryCompileProtoFiles } from 'buffers-protocol/compiler';
+
+const files = [parseProto('syntax = "proto3"; message Order { Missing item = 1; }', 'order.proto')];
+try {
+  compileProtoFiles(files);
+} catch (error) {
+  if (!(error instanceof ProtoCompileError)) throw error;
+  console.log(error.diagnostics[0]?.code);
+}
+const result = tryCompileProtoFiles(files);
+if (!result.ok) console.log(result.diagnostics[0]?.code);
+// Both calls report unresolved-type.
+```
+
 ## Development
 
 ```sh

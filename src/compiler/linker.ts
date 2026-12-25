@@ -1532,3 +1532,17 @@ function issue(
 ): ProtoDiagnostic {
   return new ProtoDiagnostic(code, message, location, severity);
 }
+
+export type ProtoCompileOutcome =
+  | ({ readonly ok: true } & ProtoCompileResult)
+  | { readonly ok: false; readonly diagnostics: readonly ProtoDiagnostic[] };
+
+/** Collect linking errors as data for tools that compile already parsed files. */
+export function tryCompileProtoFiles(files: readonly ProtoFile[]): ProtoCompileOutcome {
+  try {
+    return { ok: true, ...compileProtoFilesWithDiagnostics(files) };
+  } catch (error) {
+    if (error instanceof ProtoCompileError) return { ok: false, diagnostics: error.diagnostics };
+    throw error;
+  }
+}
