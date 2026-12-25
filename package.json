@@ -1,7 +1,7 @@
 {
   "name": "buffers-protocol",
   "version": "0.2.0",
-  "description": "A typed Protocol Buffers compiler and runtime for TypeScript and JavaScript.",
+  "description": "Compile Protocol Buffers schemas and serialize messages in TypeScript and JavaScript.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/buffers-protocol.git"
@@ -17,7 +17,9 @@
     "protoc",
     "compiler",
     "code-generation",
-    "serialization"
+    "serialization",
+    "proto3",
+    "javascript"
   ],
   "license": "Apache-2.0",
   "type": "module",
@@ -26,6 +28,7 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",
@@ -70,7 +73,7 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "test:conformance": "bash scripts/run-conformance.sh",
     "coverage": "npm run build && node --experimental-test-coverage --test test/*.test.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false"
   },
   "devDependencies": {
     "@babel/parser": ">=7.29.21",

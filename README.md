@@ -1,5 +1,7 @@
 # buffers-protocol
 
+Node.js 20+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Protocol Buffers for TypeScript and JavaScript: a schema compiler, typed
 generator, runtime, and `protoc` plugin for Proto2, Proto3, and Editions.
 
@@ -151,16 +153,19 @@ Larger limits use that maximum. Cyclic message objects produce a `WireFormatErro
 
 ### Copying messages
 
+The copying, ProtoJSON, and TextFormat snippets extend the runtime example
+that calls `compileProtoFiles`. Append each snippet separately to that example.
+
 When you edit a decoded message and forward it to a newer service, use
 `cloneMessage()` to retain unknown wire fields along with extensions and
 oneof state:
 
 ```ts
-import { cloneMessage, encodeMessage } from 'buffers-protocol/runtime';
+import { cloneMessage } from 'buffers-protocol/runtime';
 
-const updated = cloneMessage(schema, 'orders.Order', decodedOrder);
-updated.status = 'shipped';
-const bytes = encodeMessage(schema, 'orders.Order', updated);
+const updated = cloneMessage(schema, 'Order', received);
+updated.id = 'order-456';
+const forwarded = encodeMessage(schema, 'Order', updated);
 ```
 
 `cloneMessage()` also copies nested messages, maps, and repeated fields, so the
@@ -191,8 +196,8 @@ with the same schema and message objects used by the binary and ProtoJSON APIs.
 ```ts
 import { parseMessageText, stringifyMessageText } from 'buffers-protocol/runtime';
 
-const message = parseMessageText(schema, 'orders.Order', 'id: 42');
-const text = stringifyMessageText(schema, 'orders.Order', message);
+const message = parseMessageText(schema, 'Order', 'id: "order-123"');
+const text = stringifyMessageText(schema, 'Order', message);
 ```
 
 TextFormat supports registered extensions and MessageSet type names.
@@ -258,3 +263,6 @@ parsing for the suite's duplicate-key checks.
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+[lh-pkg]: https://www.npmjs.com/package/buffers-protocol
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
