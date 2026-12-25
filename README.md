@@ -5,7 +5,7 @@ Node.js 20+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 Protocol Buffers for TypeScript and JavaScript: a schema compiler, typed
 generator, runtime, and `protoc` plugin for Proto2, Proto3, and Editions.
 
-[Quick start](#quick-start) · [Generated code](#generated-code) · [ProtoJSON](#protojson) · [TextFormat](#textformat) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Generated code](#generated-code) · [ProtoJSON](#protojson) · [TextFormat](#textformat) · [Development](#development) · [License](#license)
 
 The project targets modern Node.js and browsers. Generated messages use plain
 TypeScript objects, and 64-bit integer fields use `bigint` so their full wire
