@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.2.0 — 2026-12-24
 
 - **Breaking** Keep a field that arrives with another wire type as an unknown field, as Google's runtimes do. Such input was rejected before.
 - **Breaking** Reject schemas that `protoc` 37.1 rejects, such as a closed enum in a Proto3 message, a wrong value for a custom option, a missing required option field, `jstype` or `lazy` on an unsuitable field, or a non-lite file that imports a lite one.
