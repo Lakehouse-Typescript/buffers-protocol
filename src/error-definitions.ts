@@ -4,4 +4,6 @@ export class PluginWireError extends Error {
 
 export class WireFormatError extends Error {
   readonly name = 'WireFormatError';
+  /** Nested message fields traversed before a binary decode failed, outermost first. */
+  readonly fieldPath: string[] = [];
 }

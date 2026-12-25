@@ -40,6 +40,7 @@ export interface DecodeOptions {
   readonly preserveUnknownFields?: boolean;
   readonly checkRequired?: boolean;
   readonly recursionLimit?: number;
+  /** Total encoded size, including nested messages, field tags and lengths. Zero admits an empty input. */
   readonly maxBytes?: number;
   /** Omit empty extension storage on Proto3 messages without extension ranges. Defaults to true. */
   readonly omitEmptyExtensions?: boolean;
@@ -561,6 +562,9 @@ export function decodeMessage<T extends object = Record<string, unknown>>(
 ): T {
   const descriptor = resolveMessageDescriptor(schema, message);
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new WireFormatError("Message size limit must be a non-negative safe integer.");
+  }
   if (bytes.length > maxBytes) throw new WireFormatError(`Input exceeds the configured ${maxBytes}-byte limit.`);
   const recursionLimit = checkedRecursionLimit(options.recursionLimit);
   let reader = new Reader(bytes);
@@ -1363,16 +1367,21 @@ function decodePlannedMessage(
       const child = schema.messages.get(field.child);
       if (child === undefined) return undefined;
       const childPlan = getPlannedDecodeFields(child);
-      const frame = reader.enterDelimited();
-      const previous = field.repeated ? undefined : result[field.name];
-      const childInitial = previous === undefined ? undefined : requireMessage(previous, child.fullName);
-      const value = childPlan === undefined
-        ? decodeMessageBody(schema, child, reader, options, depth + 1, recursionLimit, undefined, childInitial)
-        : decodePlannedMessage(schema, child, childPlan, reader, options, depth + 1, recursionLimit, childInitial);
-      if (value === undefined) return undefined;
-      reader.leaveDelimited(frame);
-      if (field.repeated) (result[field.name] as unknown[]).push(value);
-      else result[field.name] = value;
+      try {
+        const frame = reader.enterDelimited();
+        const previous = field.repeated ? undefined : result[field.name];
+        const childInitial = previous === undefined ? undefined : requireMessage(previous, child.fullName);
+        const value = childPlan === undefined
+          ? decodeMessageBody(schema, child, reader, options, depth + 1, recursionLimit, undefined, childInitial)
+          : decodePlannedMessage(schema, child, childPlan, reader, options, depth + 1, recursionLimit, childInitial);
+        if (value === undefined) return undefined;
+        reader.leaveDelimited(frame);
+        if (field.repeated) (result[field.name] as unknown[]).push(value);
+        else result[field.name] = value;
+      } catch (error) {
+        if (error instanceof WireFormatError) error.fieldPath.unshift(field.name);
+        throw error;
+      }
     } else if (field.kind === "enum") {
       if (field.repeated && wire === 2) {
         const packed = reader.readSubReader();
@@ -1897,10 +1906,15 @@ function readFieldValue(
   if (isMessageType(field.type)) {
     const descriptor = resolveMessageDescriptor(schema, field.type.message);
     const initial = previous === undefined ? undefined : requireMessage(previous, descriptor.fullName);
-    if (field.messageEncoding === "delimited") {
-      return decodeMessageBody(schema, descriptor, reader, options, depth + 1, recursionLimit, field.number, initial);
+    try {
+      if (field.messageEncoding === "delimited") {
+        return decodeMessageBody(schema, descriptor, reader, options, depth + 1, recursionLimit, field.number, initial);
+      }
+      return readDelimitedMessage(schema, descriptor, reader, options, depth + 1, recursionLimit, initial);
+    } catch (error) {
+      if (error instanceof WireFormatError) error.fieldPath.unshift(field.name);
+      throw error;
     }
-    return readDelimitedMessage(schema, descriptor, reader, options, depth + 1, recursionLimit, initial);
   }
   return readScalarValue(reader, field.type, field.utf8Validation);
 }

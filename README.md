@@ -266,3 +266,11 @@ Apache License 2.0. See [LICENSE](LICENSE).
 
 [lh-pkg]: https://www.npmjs.com/package/buffers-protocol
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
+
+### Budget a nested message
+
+For `message Node { Node child = 1; }`, two nested empty children encode as
+`0a 02 0a 00`. Pass `{ maxBytes: 4 }` to `decodeMessage` for the whole tree.
+A three-byte budget fails at the root before parsing. With four bytes and
+`recursionLimit: 1`, the decoder reaches the second child and the
+`WireFormatError.fieldPath` array contains `["child", "child"]`.

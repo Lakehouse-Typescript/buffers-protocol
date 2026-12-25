@@ -1031,3 +1031,14 @@ test("covers extension defaults, merging, unpacked values, and malformed descrip
   const lowSurrogateSchema = schema(`syntax = "proto3"; message Text { string value = 1; }`);
   assert.throws(() => encodeMessage(lowSurrogateSchema, "Text", { value: "\udc00" }), /unpaired UTF-16 surrogate/);
 });
+
+test("byte budgets include nested values and recursion errors identify the field path", () => {
+  const descriptors = schema('syntax = "proto3"; message Node { Node child = 1; }');
+  const bytes = encodeMessage(descriptors, "Node", { child: { child: {} } });
+  assert.doesNotThrow(() => decodeMessage(descriptors, "Node", bytes, { maxBytes: bytes.length }));
+  for (const maxBytes of [bytes.length - 1, NaN, Infinity, -1, 1.5]) {
+    assert.throws(() => decodeMessage(descriptors, "Node", bytes, { maxBytes }), WireFormatError);
+  }
+  assert.throws(() => decodeMessage(descriptors, "Node", bytes, { recursionLimit: 1 }),
+    { fieldPath: ["child", "child"] });
+});
