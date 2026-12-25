@@ -1,6 +1,6 @@
 {
   "name": "buffers-protocol",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Compile Protocol Buffers schemas and serialize messages in TypeScript and JavaScript.",
   "repository": {
     "type": "git",
