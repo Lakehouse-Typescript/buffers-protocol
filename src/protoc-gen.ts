@@ -1,7 +1,24 @@
 #!/usr/bin/env node
+import { createRequire } from "node:module";
 import { processCodeGeneratorRequest } from "./plugin/index.js";
 
 async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === "--version") {
+    const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+    console.log(`protoc-gen-protobuf-typescript ${version}`);
+    return;
+  }
+  if (process.argv.length > 2) {
+    const command = "protoc-gen-protobuf-typescript";
+    if (process.argv.length === 3 && (process.argv[2] === "--help" || process.argv[2] === "-h")) {
+      console.log(`Usage: ${command} [--help | --version]
+
+Use protoc --protobuf-typescript_out=OUT_DIR FILE.proto to generate TypeScript.
+The plugin reads a CodeGeneratorRequest from stdin and writes a CodeGeneratorResponse to stdout.`);
+      return;
+    }
+    throw new Error(`${command}: Unknown argument ${process.argv[2]}. Run ${command} --help for usage.`);
+  }
   const chunks: Uint8Array[] = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const input = concatenate(chunks);
