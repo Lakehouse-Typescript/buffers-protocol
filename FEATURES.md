@@ -1,4 +1,6 @@
-# Protocol Buffers features
+# Buffers Protocol features
+
+[Quick start](README.md#quick-start) · [buffers-protocol](README.md)
 
 ## Compile schemas
 
