@@ -34,6 +34,8 @@
     "THIRD_PARTY_NOTICES.md",
     "third_party/protobuf/LICENSE"
   ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
@@ -58,7 +60,8 @@
     "./plugin": {
       "types": "./dist/plugin/index.d.ts",
       "default": "./dist/plugin/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "protoc-gen-protobuf-typescript": "dist/protoc-gen.js",

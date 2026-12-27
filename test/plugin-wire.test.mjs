@@ -104,6 +104,18 @@ test("reads singular and repeated wire values with strict encodings", () => {
   assert.throws(() => getRepeatedStrings(parseWireFields(encodeBytesField(1, Uint8Array.of(0xff))), 1), /invalid UTF-8/i);
 });
 
+test("plugin strings preserve independent UTF-8 boundaries after a decoding error", () => {
+  const broken = parseWireFields(concatenate([encodeStringField(3, "prefix"), encodeBytesField(3, Uint8Array.of(0xe2))]));
+  assert.throws(() => getRepeatedStrings(broken, 3), /Field 3 contains invalid UTF-8/);
+  const labels = ["", "\uFEFFname", "résumé", "東京", "🎯", "\uFEFF"];
+  const fields = parseWireFields(concatenate(labels.flatMap((label) => [
+    encodeStringField(3, label), encodeVarintField(4, 7),
+  ])));
+  assert.deepEqual(getRepeatedStrings(fields, 3), labels);
+  assert.equal(getString(fields, 3), labels.at(-1));
+  assert.deepEqual(getRepeatedBytes(fields, 3), labels.map((label) => new TextEncoder().encode(label)));
+});
+
 test("encodes fields and validates tags, varints, groups, and lengths", () => {
   assert.deepEqual(encodeStringField(1, "a"), Uint8Array.of(0x0a, 0x01, 0x61));
   assert.deepEqual(encodeBytesField(2, Uint8Array.of(1, 2)), Uint8Array.of(0x12, 0x02, 0x01, 0x02));

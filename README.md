@@ -4,7 +4,7 @@ Compile Protocol Buffers schemas and generate typed message codecs for TypeScrip
 
 Node.js 20+ · [`buffers-protocol` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Generated code](#generated-code) · [ProtoJSON](#protojson) · [TextFormat](#textformat) · [Development](#development) · [License](#license)
+[Quick start](#quick-start) · [Schema descriptors](#schema-descriptors) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Generated code](#generated-code) · [ProtoJSON](#protojson) · [TextFormat](#textformat) · [Development](#development) · [License](#license)
 
 The project targets modern Node.js and browsers. Generated messages use plain
 TypeScript objects, and 64-bit integer fields use `bigint` so their full wire
@@ -17,6 +17,9 @@ npm install buffers-protocol
 ```
 
 ## Quick start
+
+Use the [generated code](#generated-code) path for a schema you ship with
+your application. For schemas supplied at runtime, use the [schema descriptors](#schema-descriptors).
 
 Describe your messages in `proto/shop.proto`:
 
@@ -73,12 +76,14 @@ console.log(JSON.stringify(Order.toJson(decoded)));
 
 For a `tsc` build that emits JavaScript, import `./generated/shop_pb.js`.
 
-### Without generated code
+### Compile a schema at runtime
 
-The runtime also compiles schemas itself. Messages then have no types of their own:
+Use `buffers-protocol/compiler` to parse and link a schema once. Reuse it
+with `buffers-protocol/runtime` to encode and decode each message.
 
 ```ts
-import { compileProtoFiles, createMessage, decodeMessage, encodeMessage, parseProto } from 'buffers-protocol';
+import { compileProtoFiles, parseProto } from 'buffers-protocol/compiler';
+import { createMessage, decodeMessage, encodeMessage } from 'buffers-protocol/runtime';
 
 const schema = compileProtoFiles([
   parseProto('syntax = "proto3"; message Order { string id = 1; }', 'orders.proto'),
@@ -86,6 +91,7 @@ const schema = compileProtoFiles([
 const order = createMessage(schema, 'Order', { id: 'order-123' });
 const bytes = encodeMessage(schema, 'Order', order);
 const received = decodeMessage(schema, 'Order', bytes);
+console.log(received.id); // order-123
 ```
 
 ## Generated code
@@ -94,7 +100,7 @@ The CLI reads `.proto` source files directly. To use `protoc` instead, put the
 `protoc-gen-protobuf-typescript` executable of this package on `PATH`:
 
 ```sh
-protoc --proto_path=proto --protobuf-typescript_out=. proto/api.proto
+protoc --proto_path=proto --protobuf-typescript_out=. proto/shop.proto
 ```
 
 The compiler bundles the standard Google Protocol Buffers `.proto` sources
@@ -137,20 +143,28 @@ messages.
 
 Generated `decode` methods accept the same options as `decodeMessage`.
 
-Messages without extension ranges have no `$extensions` set after decoding. Set
-`omitEmptyExtensions: false` to add an empty one:
+For schemas without extension ranges, decoding omits `$extensions` by default.
+Set `omitEmptyExtensions: false` to include an empty set.
 
 ```ts
 const message = Order.decode(bytes, { omitEmptyExtensions: false });
 ```
 
-Fields that the schema does not know, or that have another wire type, are kept
-in `unknownFieldsSymbol` and written again by the encoder. So are unknown values
-of closed enums. Set `preserveUnknownFields: false` to drop them.
+The decoder keeps unrecognized fields, fields with a different wire type and
+unknown values of closed enums in `unknownFieldsSymbol`. The encoder writes
+them back on the next round trip. Set `preserveUnknownFields: false` to drop them.
 
 Encoding, decoding and initialization checks use a default nesting limit of 100.
 The runtime APIs accept a `recursionLimit` up to `MAX_MESSAGE_RECURSION` (512).
 Larger limits use that maximum. Cyclic message objects produce a `WireFormatError`.
+
+### Budget a nested message
+
+For `message Node { Node child = 1; }`, two nested empty children encode as
+`0a 02 0a 00`. Pass `{ maxBytes: 4 }` to `decodeMessage` for the whole tree.
+With a three-byte budget the decoder reports a size error at the root before parsing. With four bytes and
+`recursionLimit: 1`, the decoder reaches the second child and the
+`WireFormatError.fieldPath` array contains `["child", "child"]`.
 
 ### Copying messages
 
@@ -318,11 +332,3 @@ Apache License 2.0. See [LICENSE](LICENSE).
 
 [lh-pkg]: https://www.npmjs.com/package/buffers-protocol
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
-
-### Budget a nested message
-
-For `message Node { Node child = 1; }`, two nested empty children encode as
-`0a 02 0a 00`. Pass `{ maxBytes: 4 }` to `decodeMessage` for the whole tree.
-A three-byte budget fails at the root before parsing. With four bytes and
-`recursionLimit: 1`, the decoder reaches the second child and the
-`WireFormatError.fieldPath` array contains `["child", "child"]`.

@@ -8,6 +8,8 @@ export interface WireField {
 export { PluginWireError } from '../error-definitions.js';
 
 export const DEFAULT_RECURSION_LIMIT = 100;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const utf8Encoder = new TextEncoder();
 
 export function parseWireFields(bytes: Uint8Array): readonly WireField[] {
   const fields: WireField[] = [];
@@ -55,31 +57,35 @@ export function getBytes(fields: readonly WireField[], number: number): Uint8Arr
   return field.value;
 }
 
-export function getString(fields: readonly WireField[], number: number): string | undefined {
-  const bytes = getBytes(fields, number);
-  if (bytes === undefined) return undefined;
+function decodeString(bytes: Uint8Array, number: number): string {
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return utf8Decoder.decode(bytes);
   } catch (error) {
     throw new PluginWireError(`Field ${number} contains invalid UTF-8: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-export function getRepeatedBytes(fields: readonly WireField[], number: number): readonly Uint8Array[] {
-  return fields.filter((field) => field.number === number).map((field) => {
+export function getString(fields: readonly WireField[], number: number): string | undefined {
+  const bytes = getBytes(fields, number);
+  return bytes === undefined ? undefined : decodeString(bytes, number);
+}
+
+function readRepeated<T>(fields: readonly WireField[], number: number, read: (bytes: Uint8Array, number: number) => T): T[] {
+  const values: T[] = [];
+  for (const field of fields) {
+    if (field.number !== number) continue;
     if (field.wireType !== 2 || typeof field.value === "bigint") throw new PluginWireError(`Repeated field ${number} must use length-delimited encoding.`);
-    return field.value;
-  });
+    values.push(read(field.value, number));
+  }
+  return values;
+}
+
+export function getRepeatedBytes(fields: readonly WireField[], number: number): readonly Uint8Array[] {
+  return readRepeated(fields, number, (bytes) => bytes);
 }
 
 export function getRepeatedStrings(fields: readonly WireField[], number: number): readonly string[] {
-  return getRepeatedBytes(fields, number).map((bytes) => {
-    try {
-      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    } catch (error) {
-      throw new PluginWireError(`Field ${number} contains invalid UTF-8: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  });
+  return readRepeated(fields, number, decodeString);
 }
 
 export function getRepeatedInt32(fields: readonly WireField[], number: number): readonly number[] {
@@ -96,7 +102,7 @@ export function getRepeatedInt32(fields: readonly WireField[], number: number): 
 }
 
 export function encodeStringField(number: number, value: string): Uint8Array {
-  return encodeLengthDelimitedField(number, new TextEncoder().encode(value));
+  return encodeLengthDelimitedField(number, utf8Encoder.encode(value));
 }
 
 export function encodeBytesField(number: number, value: Uint8Array): Uint8Array {
