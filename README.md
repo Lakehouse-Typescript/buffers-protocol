@@ -294,6 +294,17 @@ to a `protoc` 35.1 executable on other platforms. Set
 The runner includes recommended cases and enables strict duplicate-field
 parsing for the suite's duplicate-key checks.
 
+### Check binary round trips
+
+Include a leading `U+FEFF` in a string field and in a map key. The wire
+fixtures preserve both values and check that decoded bytes remain independent
+of the input buffer.
+
+```sh
+npm run build
+node --test test/wire.test.mjs
+```
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
