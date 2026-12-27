@@ -47,7 +47,10 @@ Generate `generated/shop_pb.ts` from it:
 npx buffers-protocol generate --proto-path proto --out-dir generated proto/shop.proto
 ```
 
-Then create, encode and decode messages:
+Save the following as `order.mts` beside the `generated` directory. With
+Node.js 22.18 or later, run `node order.mts`. The first two lines are
+`7n Ada` and `tok_1`. In the JSON line, the 64-bit ID is the string `"7"`,
+which preserves integer precision across JSON consumers.
 
 ```ts
 import { Order, OrderStatus } from './generated/shop_pb.ts';
@@ -68,8 +71,7 @@ if (decoded.payment?.case === 'cardToken') console.log(decoded.payment.value); /
 console.log(JSON.stringify(Order.toJson(decoded)));
 ```
 
-Node.js 22.18 and later run this file as it is. If you compile with `tsc`,
-import `./generated/shop_pb.js` instead.
+For a `tsc` build that emits JavaScript, import `./generated/shop_pb.js`.
 
 ### Without generated code
 

@@ -501,23 +501,24 @@ function parseDefault(value: string, type: number): ProtoConstant {
 }
 
 function decodeCEscapes(value: string): Uint8Array {
-  const result: number[] = [];
   const encoder = new TextEncoder();
+  if (!value.includes("\\")) return encoder.encode(value);
+
+  const result: number[] = [];
+  const simple: Readonly<Record<string, number>> = {
+    a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, "\\": 92, "'": 39, '"': 34, "?": 63,
+  };
   for (let index = 0; index < value.length; index++) {
-    const character = value[index]!;
-    if (character !== "\\") {
-      const codePoint = value.codePointAt(index)!;
-      const decoded = String.fromCodePoint(codePoint);
-      result.push(...encoder.encode(decoded));
-      index += decoded.length - 1;
+    if (value[index] !== "\\") {
+      const escape = value.indexOf("\\", index);
+      const end = escape === -1 ? value.length : escape;
+      for (const byte of encoder.encode(value.slice(index, end))) result.push(byte);
+      index = end - 1;
       continue;
     }
     const next = value[++index];
     if (next === undefined) throw new PluginWireError("Bytes default contains a trailing escape.");
-    const simple: Readonly<Record<string, string>> = {
-      a: "\u0007", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\u000b", "\\": "\\", "'": "'", '"': '"', "?": "?",
-    };
-    if (simple[next] !== undefined) { result.push(...encoder.encode(simple[next]!)); continue; }
+    if (simple[next] !== undefined) { result.push(simple[next]); continue; }
     if (next === "x" || next === "X") {
       const match = /^[0-9a-fA-F]{1,2}/.exec(value.slice(index + 1));
       if (match === null) throw new PluginWireError("Bytes default has an invalid hexadecimal escape.");

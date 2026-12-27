@@ -145,6 +145,7 @@ test("decodes floating defaults, opaque features, and C string escapes", () => {
     field("integer", 5, 13, [encodeStringField(7, "7")]),
     field("emoji", 6, 12, [encodeStringField(7, "😀")]),
     field("escaped", 7, 12, [encodeStringField(7, "\\n\\t\\\\")]),
+    field("mixed", 8, 12, [encodeStringField(7, "東京\\000😀\\xffA\\nend")]),
   ]);
   const featureSet = encodeMessageField(50, [
     encodeVarintField(8, 255),
@@ -165,6 +166,9 @@ test("decodes floating defaults, opaque features, and C string escapes", () => {
   assert.equal(defaults[4], 7);
   assert.deepEqual(defaults[5], Uint8Array.of(0xf0, 0x9f, 0x98, 0x80));
   assert.deepEqual(defaults[6], Uint8Array.of(10, 9, 92));
+  assert.deepEqual(defaults[7], Uint8Array.from([
+    ...new TextEncoder().encode("東京\0😀"), 255, 65, 10, 101, 110, 100,
+  ]));
   assert.ok(file.options.some((option) => option.rawFeatureSet !== undefined));
 });
 
