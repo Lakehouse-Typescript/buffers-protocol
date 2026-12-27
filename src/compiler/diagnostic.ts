@@ -36,3 +36,19 @@ export function spanFrom(
 ): SourceSpan {
   return { start, end, ...documentation };
 }
+
+/** Match ProtoDiagnostic and optionally narrow its code. */
+export function isProtoDiagnostic<
+  Value extends ProtoDiagnostic["code"],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is ProtoDiagnostic & { readonly code: Value };
+export function isProtoDiagnostic(
+  error: unknown, ...codes: ProtoDiagnostic["code"][]
+): error is ProtoDiagnostic;
+export function isProtoDiagnostic(
+  error: unknown, ...codes: ProtoDiagnostic["code"][]
+): error is ProtoDiagnostic {
+  return error instanceof ProtoDiagnostic &&
+    (codes.length === 0 || codes.includes(error.code));
+}

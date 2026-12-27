@@ -277,6 +277,13 @@ if (!result.ok) console.log(result.diagnostics[0]?.code);
 // Both calls report unresolved-type.
 ```
 
+## Narrow caught errors
+
+Import `isProtoDiagnostic` from `buffers-protocol` or
+`buffers-protocol/errors`. `isProtoDiagnostic(error, 'invalid-syntax')`
+narrows `error.code` to `'invalid-syntax'`. Pass several values to match any
+of them, or just `error` to match the class.
+
 ## Development
 
 ```sh
