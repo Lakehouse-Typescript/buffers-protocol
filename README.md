@@ -249,6 +249,17 @@ each array to the current row count before encoding.
 
 ## Report compiler errors
 
+Use the same diagnostic branch for source text and linked files.
+
+```ts
+import { tryParseProto, tryCompileProtoFiles } from 'buffers-protocol/compiler';
+
+const parsed = tryParseProto('syntax = "proto3"; message Item {}', 'item.proto');
+const result = parsed.ok ? tryCompileProtoFiles([parsed.file]) : parsed;
+if (result.ok) console.log(result.schema);
+else for (const issue of result.diagnostics) console.log(issue.code, issue.location);
+```
+
 `parseProto` handles syntax first. For parsed files, use `compileProtoFiles` to throw on linking errors, or `tryCompileProtoFiles` to display the same diagnostics in an editor. A successful result includes the schema and warnings.
 
 ```ts

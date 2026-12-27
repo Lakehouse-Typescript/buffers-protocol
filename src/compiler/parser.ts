@@ -875,3 +875,17 @@ export function parseProto(input: string, sourceName = "<input>"): ProtoFile {
   const tokens = tokenizeProto(input, sourceName);
   return new ProtoParser(tokens, sourceName).parse();
 }
+
+export type ProtoParseOutcome =
+  | { readonly ok: true; readonly file: ProtoFile }
+  | { readonly ok: false; readonly diagnostics: readonly ProtoDiagnostic[] };
+
+/** Parse a source and return syntax diagnostics in the same shape as linking errors. */
+export function tryParseProto(input: string, sourceName = "<input>"): ProtoParseOutcome {
+  try {
+    return { ok: true, file: parseProto(input, sourceName) };
+  } catch (error) {
+    if (error instanceof ProtoDiagnostic) return { ok: false, diagnostics: [error] };
+    throw error;
+  }
+}
