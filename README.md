@@ -167,6 +167,9 @@ import { cloneMessage } from 'buffers-protocol/runtime';
 const updated = cloneMessage(schema, 'Order', received);
 updated.id = 'order-456';
 const forwarded = encodeMessage(schema, 'Order', updated);
+
+console.log(received.id); // order-123
+console.log(decodeMessage(schema, 'Order', forwarded).id); // order-456
 ```
 
 `cloneMessage()` also copies nested messages, maps, and repeated fields, so the
