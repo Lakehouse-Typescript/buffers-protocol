@@ -405,6 +405,23 @@ class Reader {
     return Number(BigInt.asUintN(32, this.readVarint()));
   }
 
+  // Tags and common lengths fit in five bytes. Keep all 35 bits so that
+  // invalid field numbers cannot wrap to a valid uint32. The full reader
+  // handles truncated or longer encodings with its usual cursor and errors.
+  private readHeaderVarint(): number {
+    let value = 0;
+    const end = Math.min(this.offset + 5, this.limit);
+    for (let i = this.offset, scale = 1; i < end; i++, scale *= 128) {
+      const byte = this.bytes[i]!;
+      value += (byte & 0x7f) * scale;
+      if (byte < 0x80) {
+        this.offset = i + 1;
+        return value;
+      }
+    }
+    return Number(this.readVarint());
+  }
+
   readTag(): number | undefined {
     if (this.done) return undefined;
     const first = this.bytes[this.offset]!;
@@ -413,14 +430,14 @@ class Reader {
       return first;
     }
     const start = this.offset;
-    const raw = this.readVarint();
+    const raw = this.readHeaderVarint();
     if (this.offset - start > 5) throw new WireFormatError("Field tag exceeds 32 bits.");
-    if (raw === 0n) throw new WireFormatError("A field tag cannot be zero.");
-    const fieldNumber = Number(raw >> 3n);
-    const wireType = Number(raw & 7n);
+    if (raw === 0) throw new WireFormatError("A field tag cannot be zero.");
+    const fieldNumber = Math.floor(raw / 8);
+    const wireType = raw & 7;
     if (fieldNumber < 1 || fieldNumber > 536_870_911) throw new WireFormatError(`Invalid field number ${fieldNumber}.`);
     if (wireType > 5) throw new WireFormatError(`Invalid wire type ${wireType}.`);
-    return Number(raw);
+    return raw;
   }
 
   readLength(): number {
@@ -430,14 +447,14 @@ class Reader {
       if (first > this.remaining) throw new WireFormatError("Length-delimited field extends past the end of the input.");
       return first;
     }
-    const length = this.readVarint();
-    if (length > BigInt(Number.MAX_SAFE_INTEGER)) throw new WireFormatError("Length-delimited field is too large.");
-    const value = Number(length);
+    const value = this.readHeaderVarint();
+    if (!Number.isSafeInteger(value)) throw new WireFormatError("Length-delimited field is too large.");
     if (value > this.remaining) throw new WireFormatError("Length-delimited field extends past the end of the input.");
     return value;
   }
 
   readBytes(length: number): Uint8Array {
+    if (!Number.isSafeInteger(length)) throw new WireFormatError("Invalid byte length.");
     if (length < 0 || length > this.remaining) throw new WireFormatError("Truncated Protocol Buffers input.");
     const start = this.offset;
     this.offset += length;

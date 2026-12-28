@@ -101,3 +101,37 @@ test('uint32 reads match the 64-bit varint reader at boundaries and in frames', 
     compare(Array.from({ length: random() % 13 }, () => random() & 255));
   }
 });
+
+test('invalid byte counts leave the reader at the same position', () => {
+  const reader = new BinaryReader(Uint8Array.of(8, 1));
+  for (const count of [NaN, 0.5, Infinity, -1, 3]) {
+    assert.throws(() => reader.readBytes(count), WireFormatError);
+    assert.equal(reader.position, 0);
+  }
+  assert.equal(reader.readTag(), 8);
+  assert.equal(reader.readUint32(), 1);
+});
+
+test('length headers retain their full width and stay within the current frame', () => {
+  for (const length of [0, 127, 128, 16383, 16384]) {
+    const prefix = varint(BigInt(length));
+    const reader = new BinaryReader(Uint8Array.from([...prefix, ...Array(length).fill(42)]));
+    assert.equal(reader.readLength(), length);
+    assert.equal(reader.remaining, length);
+  }
+  for (let width = 2; width <= 10; width++) {
+    const bytes = Uint8Array.from([0x81, ...Array(width - 2).fill(128), 0, 42]);
+    const reader = new BinaryReader(bytes);
+    assert.equal(reader.readLength(), 1);
+    assert.equal(reader.readByte(), 42);
+  }
+  for (const length of [1n << 28n, 1n << 32n, (1n << 35n) - 1n, (1n << 53n) - 1n]) {
+    assert.throws(() => new BinaryReader(Uint8Array.from(varint(length))).readLength(), /extends past/);
+  }
+  assert.throws(() => new BinaryReader(Uint8Array.from(varint(1n << 53n))).readLength(), /too large/);
+  const reader = new BinaryReader(Uint8Array.of(2, 128, 128, 1));
+  const frame = reader.enterDelimited();
+  assert.throws(() => reader.readLength(), /Truncated/);
+  reader.leaveDelimited(frame);
+  assert.equal(reader.readByte(), 1);
+});
