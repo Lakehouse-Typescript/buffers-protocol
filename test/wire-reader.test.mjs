@@ -13,7 +13,7 @@ function varint(value) {
 }
 
 test('tag reads agree for short, long and noncanonical encodings', () => {
-  for (const field of [1, 15, 16, 2047, 2048, 262144, 536870911]) {
+  for (const field of [1, 15, 16, 2047, 2048, 262143, 262144, 33554431, 33554432, 536870911]) {
     for (let wire = 0; wire <= 5; wire++) {
       const tag = field * 8 + wire;
       const bytes = varint(BigInt(tag));
@@ -39,18 +39,24 @@ test('tag reads validate malformed values and respect frame boundaries', () => {
     [[0], /field tag cannot be zero/],
     [[1], /Invalid field number 0/],
     [[14], /Invalid wire type 6/],
+    [[128, 0], /field tag cannot be zero/],
+    [[129, 0], /Invalid field number 0/],
+    [[142, 1], /Invalid wire type 6/],
     [varint(1n << 32n), /Invalid field number 536870912/],
+    [varint((1n << 35n) - 1n), /Invalid field number 4294967295/],
     [[128], /Truncated Protocol Buffers input/],
     [Array(10).fill(255), /Varint exceeds 64 bits/],
   ]) {
     assert.throws(() => new BinaryReader(Uint8Array.from(bytes)).readTag(),
       (error) => error instanceof WireFormatError && message.test(error.message));
   }
-  const reader = new BinaryReader(Uint8Array.of(1, 128, 1));
-  const frame = reader.enterDelimited();
-  assert.throws(() => reader.readTag(), /Truncated Protocol Buffers input/);
-  reader.leaveDelimited(frame);
-  assert.throws(() => reader.readTag(), /Invalid field number 0/);
+  for (let size = 1; size <= 5; size++) {
+    const reader = new BinaryReader(Uint8Array.of(size, ...Array(size).fill(128), 8));
+    const frame = reader.enterDelimited();
+    assert.throws(() => reader.readTag(), /Truncated Protocol Buffers input/);
+    reader.leaveDelimited(frame);
+    assert.equal(reader.readTag(), 8);
+  }
 });
 
 test('limits field tags to five bytes while allowing ten-byte scalar varints', () => {
