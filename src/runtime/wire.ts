@@ -1424,9 +1424,7 @@ function decodePlannedMessage(
       else result[field.name] = value;
     } else {
       if (field.repeated && field.packable && wire === 2) {
-        const packed = reader.readSubReader();
-        const values = result[field.name] as unknown[];
-        while (!packed.done) values.push(readScalarValue(packed, field.type, field.utf8));
+        readPackedScalars(reader, field.type, result[field.name] as unknown[]);
         continue;
       }
       if (wire !== field.wire) return undefined;
@@ -1438,6 +1436,29 @@ function decodePlannedMessage(
   if (unknownFields !== undefined && unknownFields.length > 0 && options.preserveUnknownFields !== false
     && initial?.[unknownFieldsSymbol] !== unknownFields) setUnknownFields(result, unknownFields);
   return result;
+}
+
+// Reuse the enclosing reader and its DataView across packed segments. Keep
+// the segment limit active so a partial value cannot consume the next tag.
+function readPackedScalars(reader: Reader, type: ScalarType, values: unknown[]): void {
+  const frame = reader.enterDelimited();
+  switch (type) {
+    case "float":
+      while (!reader.done) values.push(reader.readFloat32());
+      break;
+    case "double":
+      while (!reader.done) values.push(reader.readFloat64());
+      break;
+    case "uint32":
+      while (!reader.done) values.push(reader.readUint32());
+      break;
+    case "int32":
+      while (!reader.done) values.push(reader.readUint32() | 0);
+      break;
+    default:
+      while (!reader.done) values.push(readScalarValue(reader, type));
+  }
+  reader.leaveDelimited(frame);
 }
 
 interface ScalarDecodeField {
@@ -1503,9 +1524,7 @@ function decodeScalarMessage(
     }
     const { field, type, repeated } = entry;
     if (repeated && entry.packable && wire === 2) {
-      const packed = reader.readSubReader();
-      const values = result[field.propertyName] as unknown[];
-      while (!packed.done) values.push(readScalarValue(packed, type));
+      readPackedScalars(reader, type, result[field.propertyName] as unknown[]);
       continue;
     }
     if (wire !== entry.wire) {

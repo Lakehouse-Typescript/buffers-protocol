@@ -49,6 +49,41 @@ test("scalar decoding matches the general decoder for values and wire variants",
   compare(combined, { recursionLimit: -1 });
 });
 
+test("packed scalar segments preserve order and end before the next field", () => {
+  const packed = compileProtoFiles([parseProto(`syntax = "proto3";
+    message Samples {
+      repeated float f = 1; repeated double d = 2; repeated uint32 u = 3;
+      repeated int32 i = 4; repeated sint64 s = 5; int32 id = 6;
+    }
+    message Batch { Samples samples = 1; int32 id = 2; }
+  `, "packed.proto")]);
+  const first = encodeMessage(packed, "Samples", {
+    f: [-0, NaN], d: [Infinity], u: [0xffffffff], i: [-1], s: [-3n],
+  });
+  const last = encodeMessage(packed, "Samples", {
+    f: [1.25], d: [-0], u: [128], i: [-2147483648], s: [42n], id: 9,
+  });
+  // Empty packed float, then unpacked uint32 and int32 between packed runs.
+  const bytes = Uint8Array.of(...first, 10, 0, 24, 1, 32, 2, ...last);
+  const samples = decodeMessage(packed, "Samples", bytes);
+  assert.deepEqual(samples.f, [-0, NaN, 1.25]);
+  assert.deepEqual(samples.d, [Infinity, -0]);
+  assert.deepEqual(samples.u, [0xffffffff, 1, 128]);
+  assert.deepEqual(samples.i, [-1, 2, -2147483648]);
+  assert.deepEqual(samples.s, [-3n, 42n]);
+  assert.equal(samples.id, 9);
+  const nested = Uint8Array.of(0, 10, bytes.length, ...bytes, 16, 7).subarray(1);
+  const batch = decodeMessage(packed, "Batch", nested);
+  assert.deepEqual(batch.samples, samples);
+  assert.equal(batch.id, 7);
+  for (const segment of [[10, 3, 0, 0, 0], [18, 7, 0, 0, 0, 0, 0, 0, 0], [26, 1, 128], [42, 1, 128]]) {
+    const invalid = Uint8Array.of(...segment, 48, 9);
+    assert.throws(() => decodeMessage(packed, "Samples", invalid), /Truncated/);
+    const wrapper = Uint8Array.of(10, invalid.length, ...invalid, 16, 7);
+    assert.throws(() => decodeMessage(packed, "Batch", wrapper), /Truncated/);
+  }
+});
+
 test("signed 64-bit reads match zigzag decoding for short and noncanonical varints", () => {
   const encodings = [
     [0], [1], [2], [127], [128, 1], [255, 127], [128, 128, 1], [255, 255, 127],
