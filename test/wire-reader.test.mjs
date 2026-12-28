@@ -62,6 +62,50 @@ test('limits field tags to five bytes while allowing ten-byte scalar varints', (
   }
 });
 
+test('prefixes keep high bits and respect the current frame at every width', () => {
+  for (const width of [2, 3, 4, 5]) {
+    const bytes = varint(1n << BigInt(7 * (width - 1)));
+    for (const method of ['readTag', 'readLength']) {
+      const reader = new BinaryReader(Uint8Array.of(width - 1, ...bytes));
+      const frame = reader.enterDelimited();
+      assert.throws(() => reader[method](), /Truncated Protocol Buffers input/);
+      reader.leaveDelimited(frame);
+      assert.equal(reader.readByte(), 1);
+    }
+  }
+  // Truncating the fifth byte to four bits would turn both into valid prefixes.
+  const overflow = Uint8Array.from(varint((1n << 32n) + 8n));
+  assert.throws(() => new BinaryReader(overflow).readTag(), /Invalid field number 536870913/);
+  assert.throws(() => new BinaryReader(Uint8Array.from([...overflow, ...Array(8).fill(1)])).readLength(),
+    /extends past the end/);
+});
+
+test('length reads distinguish overlong, oversized and truncated values', () => {
+  for (const length of [0, 127, 128, 16383, 16384, 2097152]) {
+    const prefix = varint(BigInt(length));
+    const bytes = new Uint8Array(prefix.length + length);
+    bytes.set(prefix);
+    const reader = new BinaryReader(bytes);
+    assert.equal(reader.readLength(), length);
+    assert.equal(reader.remaining, length);
+  }
+  for (let width = 2; width <= 10; width++) {
+    const reader = new BinaryReader(Uint8Array.of(0x81, ...Array(width - 2).fill(0x80), 0, 17));
+    assert.equal(reader.readLength(), 1);
+    assert.equal(reader.readByte(), 17);
+  }
+  for (const [bytes, error] of [
+    [varint((1n << 53n) - 1n), /extends past the end/],
+    [varint(1n << 53n), /field is too large/],
+    [Array(9).fill(0x80), /Truncated Protocol Buffers input/],
+    [Array(10).fill(0xff), /Varint exceeds 64 bits/],
+  ]) {
+    const reader = new BinaryReader(Uint8Array.from(bytes));
+    assert.throws(() => reader.readLength(), error);
+    assert.equal(reader.done, true);
+  }
+});
+
 test('uint32 reads match the 64-bit varint reader at boundaries and in frames', () => {
   function read(bytes, method, framed) {
     const reader = new BinaryReader(Uint8Array.from(framed ? [bytes.length, ...bytes, 1] : bytes));
