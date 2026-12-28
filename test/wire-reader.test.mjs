@@ -112,6 +112,23 @@ test('length reads distinguish overlong, oversized and truncated values', () => 
   }
 });
 
+test('five-byte tags reject every overflow even when low bits form a valid tag', () => {
+  for (let fifth = 0; fifth < 128; fifth++) {
+    const reader = new BinaryReader(Uint8Array.of(5, 0x88, 0x80, 0x80, 0x80, fifth, 16));
+    const frame = reader.enterDelimited();
+    const tag = (BigInt(fifth) << 28n) | 8n;
+    if (tag <= 0xffff_ffffn) {
+      assert.equal(reader.readTag(), Number(tag));
+    } else {
+      assert.throws(() => reader.readTag(), {
+        name: 'WireFormatError', message: `Invalid field number ${tag >> 3n}.`,
+      });
+    }
+    reader.leaveDelimited(frame);
+    assert.equal(reader.readTag(), 16);
+  }
+});
+
 test('uint32 reads match the 64-bit varint reader at boundaries and in frames', () => {
   function read(bytes, method, framed) {
     const reader = new BinaryReader(Uint8Array.from(framed ? [bytes.length, ...bytes, 1] : bytes));
