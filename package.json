@@ -30,6 +30,8 @@
     "dist",
     "!dist/**/*.map",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "third_party/protobuf/LICENSE"

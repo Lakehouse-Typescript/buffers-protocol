@@ -2,7 +2,7 @@
 
 Generate typed message codecs from `.proto` files or compile schemas at runtime. The `buffers-protocol` package includes a JavaScript runtime, TypeScript generator and `protoc` plugin for Proto2, Proto3 and Editions.
 
-Node.js 20+ · [`buffers-protocol` on npm](https://www.npmjs.com/package/buffers-protocol) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 20+ · [`buffers-protocol` on npm](https://www.npmjs.com/package/buffers-protocol) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Install
 
