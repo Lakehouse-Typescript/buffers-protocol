@@ -9,7 +9,10 @@ import type {
 import { resolveMessageDescriptor } from "./registry.js";
 import { ExtensionSet } from "./extensions.js";
 import { shortestFloat } from "./float.js";
-import { assertInitialized, assertWellFormed, createMessage, decodeMessage, encodeMessage, MAX_MESSAGE_RECURSION, type MessageValue, WireFormatError } from "./wire.js";
+import {
+  assertInitialized, assertWellFormed, createMessage, decodeMessage, encodeMessage, getFieldValue,
+  MAX_MESSAGE_RECURSION, type MessageValue, WireFormatError,
+} from "./wire.js";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
@@ -25,7 +28,7 @@ export interface JsonOptions {
   readonly useProtoFieldNames?: boolean;
   readonly enumsAsNumbers?: boolean;
   readonly ignoreUnknownFields?: boolean;
-  /** Reject repeated field names, aliases and conflicting oneof members. */
+  /** Reject repeated fields, aliases, conflicting oneof members and duplicate map keys when reading JSON. */
   readonly rejectDuplicateFields?: boolean;
   readonly sortMapKeys?: boolean;
   readonly recursionLimit?: number;
@@ -154,7 +157,7 @@ function messageToJson(
   if (fullName === "google.protobuf.Value") return valueToJson(schema, value, options, depth, recursionLimit);
   const wrapperType = wrapperTypes.get(fullName);
   if (wrapperType !== undefined) {
-    return scalarToJson(wrapperType, (value as Record<string, unknown>).value);
+    return scalarToJson(wrapperType, value.value ?? getFieldValue(schema, descriptor, value, "value"));
   }
 
   const output: { [key: string]: JsonValue } = {};
@@ -168,6 +171,10 @@ function messageToJson(
       fieldValue = oneof.value;
     } else {
       fieldValue = value[field.propertyName];
+      if (options.emitDefaultValues && (fieldValue === undefined || fieldValue === null)
+        && (field.presence === "implicit" || field.label === "repeated" || field.mapKeyType !== undefined)) {
+        fieldValue = getFieldValue(schema, descriptor, value, field.name);
+      }
     }
     if (fieldValue === undefined || fieldValue === null) continue;
     if (field.mapKeyType !== undefined) {
@@ -295,12 +302,18 @@ function messageFromJson(
       }
       if (!isJsonObject(rawValue)) throw new WireFormatError(`Map field ${field.name} must be a JSON object.`);
       const map = Object.create(null) as Record<string, unknown>;
+      // An ignored enum value still counts as an occurrence of its key.
+      const seenKeys = options.rejectDuplicateFields ? new Set<string>() : undefined;
       for (const [keyValue, item] of jsonObjectEntries(rawValue)) {
         if (item === null && !isNullJsonValueField(field.type)) {
           throw new WireFormatError(`Map field ${field.name} cannot contain null values.`);
         }
         const normalizedKey = parseMapKey(field.mapKeyType, keyValue);
         if (options.isUnordered && normalizedKey !== keyValue) throw new KeyOrderNeeded();
+        if (seenKeys?.has(normalizedKey)) {
+          throw new WireFormatError(`Duplicate JSON map key ${JSON.stringify(normalizedKey)} in ${fullName}.${field.name}.`);
+        }
+        seenKeys?.add(normalizedKey);
         const value = fieldValueFromJson(schema, field, item, options, depth + 1, recursionLimit);
         if (value !== ignoredEnumValue) setOwn(map, normalizedKey, value);
       }
@@ -495,38 +508,48 @@ function checkJsonInt32(type: ScalarType, value: number): number {
   return value === 0 ? 0 : value;
 }
 
-function enumToJson(schema: SchemaDescriptor, enumName: string, value: unknown, options: JsonOptions): JsonValue {
-  if (typeof value !== "number" || !Number.isInteger(value)) throw new WireFormatError(`Enum ${enumName} values must be integers.`);
-  if (value < -2_147_483_648 || value > 2_147_483_647) throw new WireFormatError(`Enum value is outside the int32 range for ${enumName}.`);
-  if (enumName === "google.protobuf.NullValue" && value === 0) return null;
-  if (options.enumsAsNumbers) return value;
-  const enumeration = requireEnum(schema, enumName);
-  return enumeration.jsonNameByNumber.get(value) ?? enumeration.namesByNumber.get(value)?.[0] ?? value;
+function checkedEnumNumber(enumeration: EnumDescriptor, value: number): number {
+  if (value < -2_147_483_648 || value > 2_147_483_647) {
+    throw new WireFormatError(`Enum value is outside the int32 range for ${enumeration.fullName}.`);
+  }
+  if (!enumeration.open && !enumeration.namesByNumber.has(value)) {
+    throw new WireFormatError(`Unknown enum value ${value} for closed enum ${enumeration.fullName}.`);
+  }
+  return value === 0 ? 0 : value;
 }
 
-function enumFromJson(schema: SchemaDescriptor, enumName: string, value: unknown, options: JsonOptions): number | typeof ignoredEnumValue {
+function enumToJson(schema: SchemaDescriptor, enumName: string, value: unknown, options: JsonOptions): JsonValue {
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new WireFormatError(`Enum ${enumName} values must be integers.`);
+  if (enumName === "google.protobuf.NullValue" && value === 0) return null;
+  const enumeration = requireEnum(schema, enumName);
+  const numeric = checkedEnumNumber(enumeration, value);
+  if (options.enumsAsNumbers) return numeric;
+  return enumeration.jsonNameByNumber.get(numeric) ?? enumeration.namesByNumber.get(numeric)?.[0] ?? numeric;
+}
+
+function enumFromJson(
+  schema: SchemaDescriptor,
+  enumName: string,
+  value: unknown,
+  options: UnorderedJsonOptions,
+): number | typeof ignoredEnumValue {
   if (enumName === "google.protobuf.NullValue" && value === null) return 0;
   const enumeration = requireEnum(schema, enumName);
-  if (typeof value === "bigint") {
-    if (value < -2_147_483_648n || value > 2_147_483_647n) throw new WireFormatError(`Enum value is outside the int32 range for ${enumName}.`);
-    return Number(value);
-  }
-  if (value instanceof JsonNumberToken) {
-    const numeric = parseJsonInteger(value.raw);
-    if (numeric < -2_147_483_648n || numeric > 2_147_483_647n) throw new WireFormatError(`Enum value is outside the int32 range for ${enumName}.`);
-    return Number(numeric);
-  }
-  if (typeof value === "number" && Number.isInteger(value)) {
-    if (value < -2_147_483_648 || value > 2_147_483_647) throw new WireFormatError(`Enum value is outside the int32 range for ${enumName}.`);
-    return value;
-  }
-  if (typeof value !== "string") throw new WireFormatError(`Expected a name or integer for enum ${enumName}.`);
-  const numeric = enumeration.values.get(value) ?? enumeration.numberByJsonName.get(value);
-  if (numeric === undefined) {
-    if (options.ignoreUnknownFields) return ignoredEnumValue;
+  if (typeof value === "string") {
+    const named = enumeration.values.get(value) ?? enumeration.numberByJsonName.get(value);
+    if (named !== undefined) return named;
+    if (/^[+-]?\d+$/.test(value)) return checkedEnumNumber(enumeration, Number(value));
+    if (options.ignoreUnknownFields) {
+      // JSON.parse may have replaced an earlier recognized value with this ignored name.
+      if (options.isUnordered) throw new KeyOrderNeeded();
+      return ignoredEnumValue;
+    }
     throw new WireFormatError(`Unknown enum value ${JSON.stringify(value)} for ${enumName}.`);
   }
-  return numeric;
+  if (value instanceof JsonNumberToken) value = parseJsonInteger(value.raw);
+  if (typeof value === "bigint") return checkedEnumNumber(enumeration, Number(value));
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new WireFormatError(`Expected a name or integer for enum ${enumName}.`);
+  return checkedEnumNumber(enumeration, value);
 }
 
 function anyToJson(
@@ -555,6 +578,20 @@ function anyToJson(
   return result;
 }
 
+// The envelope fields bypass the normal message field checks.
+function anyField(json: Record<string, unknown>, key: "@type" | "value", options: JsonOptions): unknown {
+  const entries = options.rejectDuplicateFields && orderedEntries(json);
+  if (entries) {
+    let seen = false;
+    for (const [name] of entries) {
+      if (name !== key) continue;
+      if (seen) throw new WireFormatError(`Duplicate JSON field ${key} in google.protobuf.Any.`);
+      seen = true;
+    }
+  }
+  return json[key];
+}
+
 function anyFromJson(
   schema: SchemaDescriptor,
   descriptor: MessageDescriptor,
@@ -565,14 +602,14 @@ function anyFromJson(
 ): MessageValue {
   if (!isJsonObject(json)) throw new WireFormatError("google.protobuf.Any must be represented by a JSON object.");
   if (Object.keys(json).length === 0) return createMessage(schema, descriptor);
-  const typeUrl = json["@type"];
+  const typeUrl = anyField(json, "@type", options);
   if (typeof typeUrl !== "string" || typeUrl.length === 0) throw new WireFormatError("google.protobuf.Any requires a string @type field.");
   const typeName = typeUrl.slice(typeUrl.lastIndexOf("/") + 1);
   const valueDescriptor = resolveMessageDescriptor(schema, typeName);
   let innerJson: unknown;
   if (specialMessageNames.has(typeName)) {
     if (!("value" in json)) throw new WireFormatError(`Any containing ${typeName} requires a value field.`);
-    innerJson = json.value;
+    innerJson = anyField(json, "value", options);
     if (Object.keys(json).some((key) => key !== "@type" && key !== "value")) {
       throw new WireFormatError(`Any containing ${typeName} accepts only @type and value.`);
     }
@@ -604,7 +641,13 @@ function structFromJson(
 ): MessageValue {
   if (!isJsonObject(json)) throw new WireFormatError("google.protobuf.Struct must be represented by a JSON object.");
   const fields: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const [key, item] of jsonObjectEntries(json)) setOwn(fields, validateUnicode(key), valueFromJson(schema, resolveMessageDescriptor(schema, "google.protobuf.Value"), item, options, depth + 1, recursionLimit));
+  const valueDescriptor = resolveMessageDescriptor(schema, "google.protobuf.Value");
+  for (const [key, item] of jsonObjectEntries(json)) {
+    if (options.rejectDuplicateFields && Object.hasOwn(fields, key)) {
+      throw new WireFormatError(`Duplicate JSON field ${JSON.stringify(key)} in google.protobuf.Struct.`);
+    }
+    setOwn(fields, validateUnicode(key), valueFromJson(schema, valueDescriptor, item, options, depth + 1, recursionLimit));
+  }
   return createMessage(schema, descriptor, { fields });
 }
 
@@ -840,7 +883,7 @@ function isNullJsonValueField(type: FieldType): boolean {
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  return typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof JsonNumberToken);
 }
 
 function jsonObjectEntries(value: Record<string, unknown>): readonly (readonly [string, unknown])[] {

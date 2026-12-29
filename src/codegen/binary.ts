@@ -112,7 +112,9 @@ function renderFieldDecode(field: FieldDescriptor, enums: ReadonlyMap<string, En
   const type = field.oneof !== undefined || field.presence === "explicit" ? `globalThis.NonNullable<typeof ${target}>` : `typeof ${target}`;
   const assign = (value: string): string => field.label === "repeated"
     ? `${target}.push(${value} as typeof ${target}[number]);`
-    : `${target} = ${field.oneof === undefined ? value : `{ case: ${variant}, value: ${value} }`} as ${type};`;
+    : field.oneof === undefined ? `${target} = ${value} as ${type};`
+    : `${target} = { case: ${variant}, value: ${value} } as ${type}; `
+      + `${runtime}.keepOneofPosition((value as ${runtime}.MessageWithUnknownFields)[${runtime}.unknownFieldsSymbol], ${JSON.stringify(field.oneofPropertyName ?? field.oneof)});`;
   if (typeof field.type !== "string" && "message" in field.type) {
     return [
       `case ${field.number * 8 + 2}: {`,
@@ -187,6 +189,9 @@ export function renderBinaryEncode(message: MessageDescriptor, typeName: string,
   const lines = [
     `  if (depth > 100) throw new ${runtime}.WireFormatError("Message recursion exceeds 100.");`,
     `  if (value === null || typeof value !== "object" || globalThis.Array.isArray(value) || ${staleDescriptors(message, typeName, names)}) return ${runtime}.writeMessage(writer, ${name}, value, depth);`,
+    ...(message.oneofs.size === 0 ? [] : [
+      `  if (${runtime}.unknownFieldsSymbol in value && ${runtime}.hasOrderedOneofs(value)) return ${runtime}.writeMessage(writer, ${name}, value, depth);`,
+    ]),
     `  for (const key in value) {`,
     `    switch (key) {`,
     `      case "$extensions":${[...properties].map((item) => ` case ${JSON.stringify(item)}:`).join("")} break;`,

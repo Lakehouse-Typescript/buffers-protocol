@@ -126,6 +126,94 @@ test("applies last-wins semantics to duplicate fields and optionally rejects the
   assert.throws(() => parseMessageJson(descriptors, "Fields", `{"explicitValue":1,"explicit_value":2}`, { rejectDuplicateFields: true }), /Duplicate JSON field/);
 });
 
+test("checks keys within each map after conversion to the declared key type", () => {
+  const descriptors = schema(`
+    syntax = "proto3";
+    enum State { UNKNOWN = 0; READY = 1; }
+    message Inventory {
+      map<string, int32> counts = 1;
+      map<int64, string> labels = 2;
+      map<bool, string> flags = 3;
+      map<int32, State> states = 4;
+      repeated Inventory children = 5;
+    }
+  `);
+  const strict = { rejectDuplicateFields: true };
+  const read = (text, options) => parseMessageJson(descriptors, "Inventory", text, options);
+  for (const [text, field, key, expected] of [
+    ['{"counts":{"tea":1,"tea":2}}', "counts", "tea", 2],
+    [String.raw`{"counts":{"tea":1,"t\u0065a":3}}`, "counts", "tea", 3],
+    ['{"counts":{"__proto__":1,"__proto__":4}}', "counts", "__proto__", 4],
+    ['{"flags":{"false":"a","false":"b"}}', "flags", "false", "b"],
+    ['{"labels":{"-0":"a","0":"b"}}', "labels", "0", "b"],
+    ['{"labels":{"1":"a","01":"b"}}', "labels", "1", "b"],
+    ['{"labels":{"09007199254740993":"a","9007199254740993":"b"}}', "labels", "9007199254740993", "b"],
+  ]) {
+    assert.equal(read(text)[field][key], expected, text);
+    assert.throws(() => read(text, strict), /Duplicate JSON map key/, text);
+    assert.throws(() => read(`{"children":[${text}]}`, strict), /Duplicate JSON map key/, text);
+  }
+  assert.throws(() => fromJson(descriptors, "Inventory", { labels: { "01": "a", "1": "b" } }, strict), /Duplicate JSON map key/);
+  assert.throws(() => read('{"states":{"01":"FUTURE","1":"READY"}}', { ...strict, ignoreUnknownFields: true }), /Duplicate JSON map key/);
+  const valid = read(`{
+    "counts":{"1":1,"01":2}, "labels":{"9007199254740992":"a","9007199254740993":"b"},
+    "children":[{"counts":{"1":3}},{"counts":{"1":4}}]
+  }`, strict);
+  assert.deepEqual({ ...valid.counts }, { "1": 1, "01": 2 });
+  assert.deepEqual({ ...valid.labels }, { "9007199254740992": "a", "9007199254740993": "b" });
+  assert.deepEqual(valid.children.map(child => child.counts["1"]), [3, 4]);
+});
+
+test("keeps exact numeric tokens distinct from JSON objects", () => {
+  const descriptors = schema(`
+    syntax = "proto3";
+    import "google/protobuf/struct.proto";
+    message Item { string raw = 1; }
+    message Record {
+      map<string, string> labels = 1;
+      Item item = 2;
+      google.protobuf.Struct meta = 3;
+      google.protobuf.Value value = 4;
+    }
+  `);
+  for (const rejectDuplicateFields of [false, true]) {
+    const read = text => parseMessageJson(descriptors, "Record", text, { rejectDuplicateFields });
+    for (const key of ["labels", "item", "meta"]) {
+      for (const number of ["7", "9007199254740993"]) {
+        assert.throws(() => read(`{"${key}":${number}}`), /must be .*JSON object/);
+      }
+    }
+    const valid = { labels: { raw: "7" }, item: { raw: "7" }, meta: { raw: 7 }, value: 7 };
+    assert.deepEqual(toJson(descriptors, "Record", read(JSON.stringify(valid))), valid);
+  }
+});
+
+test("checks duplicate keys in Struct, nested Value and Any envelopes", () => {
+  const descriptors = schema(`
+    syntax = "proto3";
+    import "google/protobuf/any.proto";
+    import "google/protobuf/struct.proto";
+    message Item { int32 item_id = 1; }
+  `);
+  const type = "type.googleapis.com/Item";
+  const struct = "type.googleapis.com/google.protobuf.Struct";
+  for (const [name, text, expected] of [
+    ["Struct", '{"a":null,"a":2}', { a: 2 }],
+    ["Value", String.raw`[{"tea":1,"t\u0065a":2}]`, [{ tea: 2 }]],
+    ["Any", `{"@type":"${struct}","itemId":1,"@type":"${type}"}`, { "@type": type, itemId: 1 }],
+    ["Any", `{"value":{"a":1},"@type":"${struct}","value":{"b":2}}`, { "@type": struct, value: { b: 2 } }],
+    ["Any", `{"@type":"${struct}","value":{"a":1,"a":2}}`, { "@type": struct, value: { a: 2 } }],
+    ["Any", `{"item_id":1,"@type":"${type}","itemId":2}`, { "@type": type, itemId: 2 }],
+  ]) {
+    const message = "google.protobuf." + name;
+    assert.deepEqual(toJson(descriptors, message, parseMessageJson(descriptors, message, text)), expected);
+    assert.throws(() => parseMessageJson(descriptors, message, text, { rejectDuplicateFields: true }), /Duplicate JSON field/, text);
+  }
+  const wrapped = { "@type": struct, value: { "@type": type, value: [{ a: 1 }, { a: 2 }] } };
+  const value = parseMessageJson(descriptors, "google.protobuf.Any", JSON.stringify(wrapped), { rejectDuplicateFields: true });
+  assert.deepEqual(toJson(descriptors, "google.protobuf.Any", value), wrapped);
+});
+
 test("maps ProtoJSON names, enums, base64, maps, oneofs, and 64-bit integers", () => {
   const descriptors = schema(`
     syntax = "proto3";
@@ -455,13 +543,13 @@ test("covers scalar edge cases, Any validation, WKT values, and lossless JSON pa
   assert.equal(toJson(descriptors, "EdgeCases", { ratio: NaN }).ratio, "NaN");
   assert.equal(toJson(descriptors, "EdgeCases", { enabled: true }).enabled, true);
   assert.equal(toJson(descriptors, "EdgeCases", { count: 0n }).count, "0");
-  assert.equal(toJson(descriptors, "EdgeCases", { state: 0 }).state, 0);
+  assert.throws(() => toJson(descriptors, "EdgeCases", { state: 0 }), /Unknown enum value 0/);
   assert.equal(toJson(descriptors, "EdgeCases", { state: 1 }).state, "READY");
   assert.equal(toJson(descriptors, "EdgeCases", { payload: Uint8Array.of(97) }).payload, "YQ==");
   assert.equal(toJson(descriptors, "EdgeCases", { payload: Uint8Array.of(97, 98) }).payload, "YWI=");
   assert.equal(toJson(descriptors, "EdgeCases", { payload: Uint8Array.of(97, 98, 99) }).payload, "YWJj");
-  assert.equal(toJson(descriptors, "EdgeCases", { state: 0 }, { enumsAsNumbers: true }).state, 0);
-  assert.equal(fromJson(descriptors, "EdgeCases", { state: 0 }).state, 0);
+  assert.throws(() => toJson(descriptors, "EdgeCases", { state: 0 }, { enumsAsNumbers: true }), /Unknown enum value 0/);
+  assert.throws(() => fromJson(descriptors, "EdgeCases", { state: 0 }), /Unknown enum value 0/);
   assert.equal(parseMessageJson(descriptors, "EdgeCases", `{"state":1}`).state, 1);
   assert.equal(fromJson(descriptors, "EdgeCases", { ratio: 1.5 }).ratio, 1.5);
   assert.equal(parseMessageJson(descriptors, "EdgeCases", `{"ratio":2.5}`).ratio, 2.5);

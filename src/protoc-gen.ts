@@ -13,8 +13,14 @@ async function main(): Promise<void> {
     if (process.argv.length === 3 && (process.argv[2] === "--help" || process.argv[2] === "-h")) {
       console.log(`Usage: ${command} [--help | --version]
 
-Use protoc --protobuf-typescript_out=OUT_DIR FILE.proto to generate TypeScript.
-The plugin reads a CodeGeneratorRequest from stdin and writes a CodeGeneratorResponse to stdout.`);
+The plugin reads a CodeGeneratorRequest from stdin and writes a CodeGeneratorResponse to stdout.
+
+Options:
+  -h, --help  Show this help
+  --version   Print the package version
+
+Example:
+  protoc --protobuf-typescript_out=generated orders.proto`);
       return;
     }
     throw new Error(`${command}: Unknown argument ${process.argv[2]}. Run ${command} --help for usage.`);

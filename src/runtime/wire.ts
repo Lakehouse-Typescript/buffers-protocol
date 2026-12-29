@@ -12,6 +12,10 @@ import { WireFormatError } from '../error-definitions.js';
 
 
 export const unknownFieldsSymbol: unique symbol = Symbol.for("buffers-protocol.unknown-fields") as never;
+// An unknown field may be a future oneof alternative. Keep its position
+// with the fragments so plain-object adapters can pass the array through.
+const oneofPositions = Symbol.for("buffers-protocol.oneof-positions");
+type UnknownFields = readonly Uint8Array[] & { [oneofPositions]?: Map<string, number> };
 export const DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 export const MAX_MESSAGE_RECURSION = 512;
 /** The nesting limit of generated code, and the default of the general codec. */
@@ -453,11 +457,20 @@ class Reader {
     return value;
   }
 
-  readBytes(length: number): Uint8Array {
+  skipVarint(): void {
+    for (let i = 0; i < 9; i++) if (this.readByte() < 0x80) return;
+    if (this.readByte() > 1) throw new WireFormatError("Varint exceeds 64 bits.");
+  }
+
+  skipBytes(length: number): void {
     if (!Number.isSafeInteger(length)) throw new WireFormatError("Invalid byte length.");
     if (length < 0 || length > this.remaining) throw new WireFormatError("Truncated Protocol Buffers input.");
-    const start = this.offset;
     this.offset += length;
+  }
+
+  readBytes(length: number): Uint8Array {
+    const start = this.offset;
+    this.skipBytes(length);
     return this.bytes.subarray(start, this.offset);
   }
 
@@ -480,6 +493,8 @@ class Reader {
   }
 
   copyRange(start: number, end = this.offset): Uint8Array {
+    // Buffer.slice() aliases its input. Plain Uint8Arrays can copy directly.
+    if (this.bytes.constructor === Uint8Array) return this.bytes.slice(start, end);
     return new Uint8Array(this.bytes.subarray(start, end));
   }
 
@@ -568,7 +583,6 @@ export function writeMessageAtDepth(
     ? { checkRequired: false, deterministic: options.deterministic ?? false, [checkedEncodeTree]: true }
     : options;
   encodeMessageInto(writer, schema, descriptor, messageValue, writeOptions, depth, recursionLimit);
-  for (const unknown of readUnknownFields(messageValue)) writer.writeBytes(unknown);
 }
 
 export function decodeMessage<T extends object = Record<string, unknown>>(
@@ -686,8 +700,7 @@ export function createMessage(
   for (const [key, value] of Object.entries(initialValue)) {
     if (key !== "$extensions") setOwn(result, key, value);
   }
-  const unknown = readUnknownFields(initialValue);
-  if (unknown.length > 0) setUnknownFields(result, unknown);
+  copyUnknownFields(initialValue, result, false);
   return result;
 }
 
@@ -951,7 +964,8 @@ export function cloneMessage<T extends object>(
 ): T {
   const descriptor = resolveMessageDescriptor(schema, message);
   const messageValue = requireMessage(value, descriptor.fullName);
-  const cloned = createMessage(schema, descriptor, {});
+  const sourceExtensions = getExtensionSet(messageValue);
+  const cloned = newMessage(schema, descriptor, sourceExtensions === undefined && canOmitEmptyExtensions(descriptor, {}));
   for (const field of descriptor.fields) {
     if (field.oneof !== undefined) continue;
     const current = messageValue[field.propertyName];
@@ -975,15 +989,13 @@ export function cloneMessage<T extends object>(
     const field = fields.find((candidate) => candidate.propertyName === current.case);
     if (field !== undefined) setOwn(cloned, propertyName, { case: current.case, value: cloneFieldValue(schema, field, current.value) });
   }
-  const sourceExtensions = getExtensionSet(messageValue);
   if (sourceExtensions !== undefined) {
     const targetExtensions = getExtensionSet(cloned)!;
     for (const [extension, extensionValue] of sourceExtensions) {
       targetExtensions.set(extension, cloneExtensionValue(schema, extension, extensionValue));
     }
   }
-  const unknown = readUnknownFields(messageValue);
-  if (unknown.length > 0) setUnknownFields(cloned, unknown.map((bytes) => new Uint8Array(bytes)));
+  copyUnknownFields(messageValue, cloned, true);
   return cloned as T;
 }
 
@@ -1165,14 +1177,24 @@ function encodeMessageInto(
   if (scalarFields !== undefined) {
     encodeScalarMessageInto(writer, scalarFields, value);
     encodeExtensionsInto(writer, schema, descriptor, value, options, depth, recursionLimit);
+    writeUnknownFields(writer, value);
     return;
   }
+  const positions = descriptor.oneofs.size > 0 ? getOneofPositions(value) : undefined;
+  let deferred: { after: number; field: FieldDescriptor; current: unknown }[] | undefined;
   const fields = options.deterministic
     ? [...descriptor.fields].sort((a, b) => a.number - b.number)
     : getEncodeFields(descriptor, value);
   for (const field of fields) {
     const current = fieldValue(value, field);
     if (current === undefined || current === null) continue;
+    if (positions !== undefined && field.oneof !== undefined) {
+      const after = positions.get(field.oneofPropertyName ?? toPropertyName(field.oneof));
+      if (after !== undefined) {
+        (deferred ??= []).push({ after, field, current });
+        continue;
+      }
+    }
     if (field.mapKeyType !== undefined) {
       encodeMapField(writer, schema, field, current as Record<string, unknown>, options, depth, recursionLimit);
     } else if (field.label === "repeated") {
@@ -1190,6 +1212,15 @@ function encodeMessageInto(
     }
   }
   encodeExtensionsInto(writer, schema, descriptor, value, options, depth, recursionLimit);
+  if (deferred === undefined) return writeUnknownFields(writer, value);
+  const unknown = value[unknownFieldsSymbol] ?? [];
+  let index = 0;
+  // Different oneofs can appear on opposite sides of the same unknown.
+  for (const { after, field, current } of deferred.sort((a, b) => a.after - b.after)) {
+    while (index < after && index < unknown.length) writer.writeBytes(unknown[index++]!);
+    writeFieldValue(writer, schema, field, current, options, depth, recursionLimit);
+  }
+  while (index < unknown.length) writer.writeBytes(unknown[index++]!);
 }
 
 function encodeExtensionsInto(
@@ -1224,11 +1255,27 @@ function encodeExtensionsInto(
   }
 }
 
+/** Remember how many unknown fields preceded the last known case of a oneof. */
+export function keepOneofPosition(unknown: UnknownFields | undefined, property: string): void {
+  if (unknown === undefined || unknown.length === 0) return;
+  let positions = unknown[oneofPositions];
+  if (positions === undefined) {
+    positions = new Map();
+    Object.defineProperty(unknown, oneofPositions, { value: positions });
+  }
+  positions.set(property, unknown.length);
+}
+
+/** Generated writers delegate interleaved unknown fields to the general codec. */
+export function hasOrderedOneofs(value: object): boolean {
+  return getOneofPositions(value) !== undefined;
+}
+
 /** Write extensions and unknown fields after generated field encoding. */
 export function writeBinaryMessageTail(writer: Writer, schema: SchemaDescriptor, descriptor: MessageDescriptor, value: object, depth = 0): void {
   const message = value as MessageValue;
   if (message.$extensions !== undefined) encodeExtensionsInto(writer, schema, descriptor, message, {}, depth, 100);
-  for (const unknown of readUnknownFields(message)) writer.writeBytes(unknown);
+  writeUnknownFields(writer, message);
 }
 
 function encodePresentField(
@@ -1272,7 +1319,6 @@ function encodeMessageSetExtension(
   if (options.checkRequired ?? true) assertInitializedAtDepth(schema, child, messageValue, depth + 1, recursionLimit);
   const payload = Writer.acquire();
   encodeMessageInto(payload, schema, child, messageValue, options, depth + 1, recursionLimit);
-  for (const unknown of readUnknownFields(messageValue)) payload.writeBytes(unknown);
   const bytes = payload.finish();
   writer.writeTag(1, 3);
   writer.writeTag(2, 0);
@@ -1624,7 +1670,7 @@ function decodeMessageBody(
     } else if (extension !== undefined) {
       assignExtensionSingular(result, extension, decoded);
     } else {
-      assignSingular(result, field, decoded);
+      assignSingular(result, field, decoded, unknownFields);
     }
   }
   if (endGroupField !== undefined) throw new WireFormatError(`Group field ${endGroupField} was not terminated.`);
@@ -1800,9 +1846,10 @@ function decodeMapEntry(
   return [key, value === undefined ? defaultFieldValue(schema, valueDescriptor) : value];
 }
 
-function assignSingular(target: MessageValue, field: FieldDescriptor, value: unknown): void {
+function assignSingular(target: MessageValue, field: FieldDescriptor, value: unknown, unknown: UnknownFields): void {
   if (field.oneof !== undefined) {
     const oneofProperty = field.oneofPropertyName ?? toPropertyName(field.oneof);
+    keepOneofPosition(unknown, oneofProperty);
     setOwn(target, oneofProperty, { case: field.propertyName, value });
     return;
   }
@@ -1846,7 +1893,6 @@ function writeFieldValue(
     if (options.checkRequired ?? true) assertInitializedAtDepth(schema, descriptor, messageValue, depth + 1, recursionLimit);
     const frame = field.messageEncoding === "delimited" ? undefined : writer.beginDelimited();
     encodeMessageInto(writer, schema, descriptor, messageValue, options, depth + 1, recursionLimit);
-    for (const unknown of readUnknownFields(messageValue)) writer.writeBytes(unknown);
     if (field.messageEncoding === "delimited") {
       writer.writeTag(field.number, 4);
     } else {
@@ -2015,13 +2061,13 @@ function readScalarValue(
 export function skipField(reader: Reader, fieldNumber: number, wireType: number, depth: number, recursionLimit: number): void {
   switch (wireType) {
     case 0:
-      reader.readVarint();
+      reader.skipVarint();
       return;
     case 1:
-      reader.readBytes(8);
+      reader.skipBytes(8);
       return;
     case 2:
-      reader.readBytes(reader.readLength());
+      reader.skipBytes(reader.readLength());
       return;
     case 3: {
       if (depth >= recursionLimit) throw new WireFormatError(`Group recursion exceeds ${recursionLimit}.`);
@@ -2038,7 +2084,7 @@ export function skipField(reader: Reader, fieldNumber: number, wireType: number,
       throw new WireFormatError(`Group field ${fieldNumber} was not terminated.`);
     }
     case 5:
-      reader.readBytes(4);
+      reader.skipBytes(4);
       return;
   }
 }
@@ -2312,12 +2358,26 @@ function requireMessage(value: unknown, name: string): MessageValue {
   return value as MessageValue;
 }
 
-function readUnknownFields(value: MessageValue): readonly Uint8Array[] {
-  return value[unknownFieldsSymbol] ?? [];
+function writeUnknownFields(writer: Writer, value: MessageValue): void {
+  const unknown = value[unknownFieldsSymbol];
+  if (unknown !== undefined) for (const bytes of unknown) writer.writeBytes(bytes);
 }
 
-function setUnknownFields(value: MessageValue, unknown: readonly Uint8Array[]): void {
-  Object.defineProperty(value, unknownFieldsSymbol, { value: [...unknown], enumerable: false, configurable: true, writable: true });
+function getOneofPositions(value: MessageWithUnknownFields): Map<string, number> | undefined {
+  return (value[unknownFieldsSymbol] as UnknownFields | undefined)?.[oneofPositions];
+}
+
+function copyUnknownFields(source: MessageValue, target: MessageValue, deep: boolean): void {
+  const unknown: UnknownFields | undefined = source[unknownFieldsSymbol];
+  if (unknown === undefined || unknown.length === 0) return;
+  const copy = deep ? unknown.map((bytes) => new Uint8Array(bytes)) : [...unknown];
+  const positions = unknown[oneofPositions];
+  if (positions !== undefined) Object.defineProperty(copy, oneofPositions, { value: new Map(positions) });
+  setUnknownFields(target, copy);
+}
+
+function setUnknownFields(value: MessageValue, unknown: Uint8Array[]): void {
+  Object.defineProperty(value, unknownFieldsSymbol, { value: unknown, enumerable: false, configurable: true, writable: true });
 }
 
 function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {

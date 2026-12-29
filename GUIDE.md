@@ -112,8 +112,36 @@ console.log(received.id); // order-123
 console.log(decodeMessage(schema, 'Order', forwarded).id); // order-456
 ```
 
-`cloneMessage()` also copies nested messages, maps, and repeated fields, so the
-updated message can be changed independently of the decoded value.
+Generated bindings provide the same deep copy as `Order.clone(received)`.
+Both APIs copy nested messages, maps, repeated fields, byte arrays and the
+original extension storage shape. Each copy owns its unknown wire fields.
+
+### Forwarding across schema versions
+
+Use the same reader schema to decode, clone, edit and encode a binary message.
+For example, an older service using the generated shop bindings from the README
+can update the customer while carrying newer fields through to the next reader.
+
+```ts
+import { Order } from './generated/shop_pb.js';
+
+export function renameCustomer(bytes: Uint8Array, customer: string): Uint8Array {
+  const updated = Order.clone(Order.decode(bytes));
+  updated.customer = customer;
+  return Order.encode(updated);
+}
+```
+
+A merged payload can contain several alternatives of a `oneof`. The
+[last case on the wire wins](https://protobuf.dev/programming-guides/proto3/#oneof-features).
+For example, if a future payment token precedes a known card, the card stays
+selected after a customer edit. The opposite order keeps the future token
+selected. Use a schema with all the alternatives when editing payment itself.
+
+Adapters that project plain objects can carry the original non-enumerable
+`unknownFieldsSymbol` array through each message by reference. It holds the
+raw wire fragments and their order relative to known oneof cases. Use
+`cloneMessage()` for an independent copy before editing.
 
 ## ProtoJSON
 
@@ -128,9 +156,25 @@ const parsed = parseMessageJson(schema, 'Order', json);
 `parseMessageJson` for JSON text: it reads unquoted 64-bit integers exactly,
 which `JSON.parse` rounds.
 
-The last value wins when a field or a oneof occurs twice. Set
-`rejectDuplicateFields: true` to reject such input. Duplicate keys in the text
-can only be found by `parseMessageJson`.
+Enum fields accept declared names and decimal integers such as `1` and `"1"`.
+A custom JSON name takes precedence over a quoted integer. Closed enums
+require a declared number on input and output, including for `0`. Open
+enums preserve other signed 32-bit numbers. With `ignoreUnknownFields`, an
+unrecognized enum name leaves the last recognized value in place.
+
+Use `{ emitDefaultValues: true }` to include implicit scalar defaults and
+empty lists and maps, even on partial objects. Explicit fields retain their
+presence. A present empty wrapper such as `{ paid: {} }` for a `BoolValue`
+prints as `{"paid":false}`.
+
+By default, the last value wins for repeated keys, alternate spellings of a
+field and competing members of a `oneof`. Pass `{ rejectDuplicateFields: true }`
+to `parseMessageJson` to check the original text, including keys inside maps,
+`Struct` objects and `Any` envelopes.
+
+Both `parseMessageJson` and `fromJson` check map keys using the declared key
+type in strict mode. For example, `"01"` and `"1"` refer to the same integer
+key and to two distinct string keys.
 
 ## TextFormat
 

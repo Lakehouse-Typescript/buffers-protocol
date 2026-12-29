@@ -1,6 +1,6 @@
-# Buffers Protocol — Protocol Buffers compiler for TypeScript
+# Buffers Protocol
 
-Generate typed message codecs from `.proto` files or compile schemas at runtime. The `buffers-protocol` package includes a JavaScript runtime, TypeScript generator and `protoc` plugin for Proto2, Proto3 and Editions.
+Turn `.proto` files into TypeScript functions that encode and decode Protocol Buffers messages. You can also compile schemas at runtime. The package includes a JavaScript runtime and a `protoc` plugin for Proto2, Proto3 and Editions.
 
 Node.js 20+ · [`buffers-protocol` on npm](https://www.npmjs.com/package/buffers-protocol) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -12,7 +12,7 @@ npm install buffers-protocol
 
 ## Quick start
 
-Save the schema as `proto/shop.proto`.
+Create a `proto` directory and save this schema as `proto/shop.proto`. Each order has a 64-bit ID. The `oneof` field holds either a card token or an invoice number.
 
 ```proto
 syntax = "proto3";
@@ -35,13 +35,13 @@ message Order {
 }
 ```
 
-Generate `generated/shop_pb.ts` from the project root.
+From the project root, generate `generated/shop_pb.ts`.
 
 ```sh
 npx buffers-protocol generate --proto-path proto --out-dir generated proto/shop.proto
 ```
 
-Save this as `order.mts` alongside the `generated` directory. On Node.js 22.18 or later, run `node order.mts`. Look for `7n Ada` and `tok_1`. JSON represents the 64-bit ID as the string `"7"`.
+Save the code below as `order.mts` beside the `generated` directory. With Node.js 22.18 or later, you can run it directly with `node order.mts`.
 
 ```ts
 import { Order, OrderStatus } from './generated/shop_pb.ts';
@@ -62,9 +62,14 @@ if (decoded.payment?.case === 'cardToken') console.log(decoded.payment.value); /
 console.log(JSON.stringify(Order.toJson(decoded)));
 ```
 
+After encoding and decoding the order, you’ll see `7n Ada` and `tok_1`. In the JSON output, the 64-bit ID appears as the string `"7"`.
+
 ## Generated code
 
 For JavaScript emitted by `tsc`, import `./generated/shop_pb.js`. See [generated types](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/GUIDE.md#generated-code), [ProtoJSON](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/GUIDE.md#protojson) and [TextFormat](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/GUIDE.md#textformat).
+
+Use `Order.clone(decoded)` to edit a copy and forward fields added by a newer
+writer. See [forwarding across schema versions](GUIDE.md#forwarding-across-schema-versions).
 
 ## Schema descriptors
 

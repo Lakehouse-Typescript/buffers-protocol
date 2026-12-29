@@ -239,6 +239,13 @@ test("CLI accepts absolute inputs and option terminators, and reports import fai
     assert.equal(terminated.status, 0, terminated.stderr);
     assert.match(await readFile(join(directory, "-leading_pb.ts"), "utf8"), /interface Leading/);
 
+    for (const name of ["--help", "-h", "--version", "--", "generate"]) {
+      const missingFile = spawnSync(process.execPath, [cliPath, "--", name], { cwd: directory, encoding: "utf8" });
+      assert.equal(missingFile.status, 1);
+      assert.equal(missingFile.stdout, "");
+      assert.match(missingFile.stderr, /Cannot find input file/);
+    }
+
     await mkdir(join(directory, "proto"), { recursive: true });
     await writeFile(join(directory, "proto", "weak.proto"), [
       'syntax = "proto3";',

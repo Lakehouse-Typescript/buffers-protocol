@@ -24,11 +24,13 @@ interface LoadedInputs {
 }
 
 async function main(args: readonly string[]): Promise<void> {
-  if (args.includes("--help") || args.includes("-h")) {
+  const separator = args.indexOf("--");
+  const flags = separator < 0 ? args : args.slice(0, separator);
+  if (flags.includes("--help") || flags.includes("-h")) {
     process.stdout.write(helpText);
     return;
   }
-  if (args.includes("--version")) {
+  if (flags.includes("--version")) {
     const packageInfo = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
     process.stdout.write(`buffers-protocol ${packageInfo.version}\n`);
     return;
@@ -67,8 +69,8 @@ function parseArguments(args: readonly string[]): CliOptions {
   let readOptions = true;
   for (let index = 0; index < args.length; index++) {
     const argument = args[index]!;
-    if (argument === "generate") continue;
-    if (argument === "--") { readOptions = false; continue; }
+    if (readOptions && argument === "generate") continue;
+    if (readOptions && argument === "--") { readOptions = false; continue; }
     if (!readOptions || !argument.startsWith("-")) { inputs.push(argument); continue; }
     const [flag, inlineValue] = splitFlag(argument);
     const nextValue = (): string => {
@@ -90,7 +92,7 @@ function parseArguments(args: readonly string[]): CliOptions {
     else if (flag === "--runtime-module") runtimeModule = nextValue();
     else if (flag === "--schema-module") schemaModule = nextValue();
     else if (flag === "--suffix") suffix = nextValue();
-    else throw new Error(`Unknown option ${JSON.stringify(flag)}.`);
+    else throw new Error(`Unknown option ${JSON.stringify(flag)}. Run buffers-protocol --help for usage.`);
   }
   if (inputs.length === 0) throw new Error("Provide at least one .proto file. Use --help to see the available options.");
   if (!suffix.endsWith(".ts") || suffix.includes("/") || suffix.includes("\\")) throw new Error("--suffix must be a file suffix such as _pb.ts.");
@@ -226,6 +228,10 @@ Options:
                              Generate specialized binary codecs (default: true)
   -h, --help                 Show this help
       --version              Show the package version
+  --                         Treat remaining arguments as file names
+
+Example:
+  buffers-protocol generate -I schemas -o generated schemas/orders.proto
 `;
 
 main(process.argv.slice(2)).catch((error: unknown) => {

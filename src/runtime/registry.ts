@@ -46,7 +46,8 @@ export class SchemaRegistry implements SchemaDescriptor {
   }
 
   getExtension(extendee: string, fieldNumber: number): ExtensionDescriptor | undefined {
-    return this.extensionsByNumber.get(extensionNumberKey(normalizeTypeName(extendee), fieldNumber));
+    if (this.extensionsByNumber.size === 0) return undefined;
+    return this.extensionsByNumber.get(extensionNumberKey(extendee, fieldNumber));
   }
 
   get hasExtensions(): boolean {
@@ -81,8 +82,7 @@ export function resolveExtensionDescriptor(
   extendee: string,
   fieldNumber: number,
 ): ExtensionDescriptor | undefined {
-  const normalizedExtendee = normalizeTypeName(extendee);
-  if (schema instanceof SchemaRegistry) return schema.getExtension(normalizedExtendee, fieldNumber);
+  if (schema instanceof SchemaRegistry) return schema.getExtension(normalizeTypeName(extendee), fieldNumber);
   if (schema.extensions.size === 0) return undefined;
   let index = extensionIndexes.get(schema.extensions);
   if (index === undefined || index.size !== schema.extensions.size) {
@@ -92,7 +92,7 @@ export function resolveExtensionDescriptor(
     }
     extensionIndexes.set(schema.extensions, index);
   }
-  return index.byNumber.get(extensionNumberKey(normalizedExtendee, fieldNumber));
+  return index.byNumber.get(extensionNumberKey(extendee, fieldNumber));
 }
 
 const extensionIndexes = new WeakMap<SchemaDescriptor["extensions"], {
