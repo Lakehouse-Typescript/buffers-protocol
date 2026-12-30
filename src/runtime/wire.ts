@@ -288,23 +288,29 @@ class Reader {
         return BigInt((first & 0x7f) | ((second & 0x7f) << 7) | (third << 14));
       }
     }
-    let low = this.readByte() & 0x7f;
-    let multiplier = 0x80;
-    for (let index = 1; index < 7; index++) {
+    // Split at bit 32, in the middle of the fifth byte. Wide identifiers need
+    // only one bigint join even when the wire value takes all ten bytes.
+    let low = 0;
+    for (let shift = 0; shift < 28; shift += 7) {
       const byte = this.readByte();
-      low += (byte & 0x7f) * multiplier;
-      if ((byte & 0x80) === 0) return BigInt(low);
-      multiplier *= 0x80;
+      low |= (byte & 0x7f) << shift;
+      if (byte < 0x80) return BigInt(low);
     }
-    let result = BigInt(low);
-    for (let index = 7; index < 9; index++) {
+    const fifth = this.readByte();
+    low = (low | (fifth << 28)) >>> 0;
+    let high = (fifth & 0x70) >>> 4;
+    if (fifth < 0x80) return BigInt(low + high * 0x1_0000_0000);
+    for (let shift = 3; shift < 31; shift += 7) {
       const byte = this.readByte();
-      result |= BigInt(byte & 0x7f) << BigInt(index * 7);
-      if ((byte & 0x80) === 0) return result;
+      high |= (byte & 0x7f) << shift;
+      if (byte < 0x80) {
+        if (high < 0x20_0000) return BigInt(low + high * 0x1_0000_0000);
+        return BigInt(low) | (BigInt(high) << 32n);
+      }
     }
     const finalByte = this.readByte();
     if (finalByte > 1) throw new WireFormatError("Varint exceeds 64 bits.");
-    return result | (BigInt(finalByte) << 63n);
+    return BigInt(low) | (BigInt((high | (finalByte << 31)) >>> 0) << 32n);
   }
 
   readBoolean(): boolean {

@@ -231,6 +231,11 @@ value against the input columns. For fixed-length batches, refill the arrays
 after the synchronous encoder returns. For a shorter final batch, resize
 each array to the current row count before encoding.
 
+Run `node scripts/benchmark-wide-varints.mjs` to time 300,000 values in each
+of four width distributions and decode 50,000 shipment records with packed
+`int64` identifiers and microsecond timestamps. The benchmark verifies every
+decoded column against its original `bigint` values outside the timed interval.
+
 ## Report compiler errors
 
 Use the same diagnostic branch for source text and linked files.

@@ -129,6 +129,43 @@ test('five-byte tags reject every overflow even when low bits form a valid tag',
   }
 });
 
+test('varints span the fifth-byte split, the exact number boundary and all 64 bits', () => {
+  const values = new Set([0n, 1798559000123000n, 9007199254740993n, (1n << 64n) - 1n]);
+  for (let bit = 1n; bit < 64n; bit++) {
+    const pivot = 1n << bit;
+    values.add(pivot - 1n);
+    values.add(pivot);
+    values.add(pivot + 1n);
+  }
+  for (const value of values) {
+    const bytes = varint(value);
+    for (let width = bytes.length; width <= 10; width++) {
+      const reader = new BinaryReader(Uint8Array.of(0, width, ...bytes, 42).subarray(1));
+      const limit = reader.enterDelimited();
+      assert.equal(reader.readVarint(), value);
+      reader.leaveDelimited(limit);
+      assert.equal(reader.readByte(), 42);
+      bytes[bytes.length - 1] |= 128;
+      bytes.push(0);
+    }
+  }
+});
+
+test('varints consume only the current frame on truncation and overflow', () => {
+  for (let length = 0; length < 10; length++) {
+    const reader = new BinaryReader(Uint8Array.of(length, ...Array(length).fill(255), 1));
+    const limit = reader.enterDelimited();
+    assert.throws(() => reader.readVarint(), /Truncated Protocol Buffers input/);
+    reader.leaveDelimited(limit);
+    assert.equal(reader.readByte(), 1);
+  }
+  for (let last = 2; last < 256; last++) {
+    const reader = new BinaryReader(Uint8Array.of(...Array(9).fill(128), last, 8));
+    assert.throws(() => reader.readVarint(), /Varint exceeds 64 bits/);
+    assert.equal(reader.readByte(), 8);
+  }
+});
+
 test('uint32 reads match the 64-bit varint reader at boundaries and in frames', () => {
   function read(bytes, method, framed) {
     const reader = new BinaryReader(Uint8Array.from(framed ? [bytes.length, ...bytes, 1] : bytes));
