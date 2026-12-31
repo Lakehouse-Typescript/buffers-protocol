@@ -277,16 +277,13 @@ function renderMapEncode(field: FieldDescriptor, current: string, names: BinaryN
   const valueField = { ...field, name: "value" };
   const type = binaryType(field);
   const child = typeof field.type !== "string" && "message" in field.type ? field.type.message : undefined;
-  const convertedKey = keyType === "bool" ? `key === "true"`
-    : defaultScalar(keyType) === "0n" ? `globalThis.BigInt(key)` : `globalThis.Number(key)`;
   return [
     `${runtime}.assertMapValue(${current}, ${JSON.stringify(field.name)});`,
     `for (const key of globalThis.Object.keys(${current} as object)) {`,
     `  writer.writeUint32(${field.number * 8 + 2});`,
     `  const frame = writer.beginDelimited();`,
     ...(keyType === "string" ? [`  writer.writeUint32(10);`, `  ${writeScalar(keyType, "key", keyField)}`] : [
-      `  const keyValue = ${convertedKey};`,
-      ...(keyType === "bool" ? [] : [`  if (!(${validScalar(keyType, "keyValue")})) throw new ${runtime}.WireFormatError(${JSON.stringify(scalarError(keyType, keyField))});`]),
+      `  const keyValue = ${runtime}.convertMapKey(${JSON.stringify(keyType)}, key);`,
       `  writer.writeUint32(${8 + wireType(keyType)});`, `  ${writeScalar(keyType, "keyValue", keyField)}`,
     ]),
     `  const item = (${current} as globalThis.Record<string, unknown>)[key];`,

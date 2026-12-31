@@ -57,6 +57,13 @@ Binary encoding validates field names, map objects, and oneof selections. Set a 
 its group name and a `{ case, value }` object, using a field name from the group
 as `case`.
 
+When writing binary, ProtoJSON or TextFormat, use `"true"` and `"false"` for
+boolean map keys. Write integer keys as decimal strings within the declared
+range, such as `"0"`, `"-2"` or `"9007199254740993"`. Aliases such as `"01"`
+and `"-0"` raise `WireFormatError` because two entries could otherwise become
+one. String keys keep their spelling. Regenerate existing fast binary codecs
+to apply these checks.
+
 Comments from `.proto` files appear as JSDoc on generated files, types, fields,
 enum values, services and methods.
 
@@ -172,9 +179,9 @@ field and competing members of a `oneof`. Pass `{ rejectDuplicateFields: true }`
 to `parseMessageJson` to check the original text, including keys inside maps,
 `Struct` objects and `Any` envelopes.
 
-Both `parseMessageJson` and `fromJson` check map keys using the declared key
-type in strict mode. For example, `"01"` and `"1"` refer to the same integer
-key and to two distinct string keys.
+On input, `parseMessageJson` and `fromJson` normalize integer map keys.
+For example, `"01"` and `"1"` refer to the same integer key and to two distinct
+string keys. For an integer map, `rejectDuplicateFields` rejects that pair.
 
 ## TextFormat
 

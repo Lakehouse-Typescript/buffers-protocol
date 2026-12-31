@@ -4,7 +4,7 @@ import { ExtensionSet } from "./extensions.js";
 import { resolveMessageDescriptor } from "./registry.js";
 import { isTextTypeUrl, joinTextBytes, TextLexer } from "./text-lexer.js";
 import {
-  assertInitialized, BinaryReader, createMessage, decodeMessage, DEFAULT_MAX_MESSAGE_BYTES,
+  assertInitialized, BinaryReader, compareMapKeys, convertMapKey, createMessage, decodeMessage, DEFAULT_MAX_MESSAGE_BYTES,
   encodeMessage, isMessageSetDescriptor, MAX_MESSAGE_RECURSION, unknownFieldsSymbol, WireFormatError, type MessageValue,
 } from "./wire.js";
 
@@ -409,13 +409,11 @@ function printTextMessage(
       if (field.name === groupName.toLowerCase()) name = groupName;
     }
     if (field.mapKeyType !== undefined) {
-      const entries = Object.entries(current as Record<string, unknown>);
-      entries.sort(([left], [right]) => compareTextKeys(field.mapKeyType!, left, right));
-      for (const [key, item] of entries) {
+      const entries = Object.entries(current as Record<string, unknown>)
+        .map(([key, item]) => [convertMapKey(field.mapKeyType!, key), item] as const);
+      entries.sort(([left], [right]) => compareMapKeys(left, right));
+      for (const [keyValue, item] of entries) {
         lines.push(indent + name + " {");
-        const keyValue = field.mapKeyType === "string" ? key
-          : field.mapKeyType === "bool" ? key === "true"
-            : field.mapKeyType.endsWith("64") ? BigInt(key) : Number(key);
         lines.push(indent + "  key: " + formatTextScalar(schema, field.mapKeyType, keyValue));
         printTextField(schema, field.type, "value", item ?? defaultTextValue(schema, field.type), options, limit, depth + 1, lines);
         lines.push(indent + "}");
@@ -502,13 +500,6 @@ function quoteTextBytes(bytes: Uint8Array): string {
     chunks.push(parts.join(""));
   }
   return '"' + chunks.join("") + '"';
-}
-
-function compareTextKeys(type: NonNullable<FieldDescriptor["mapKeyType"]>, left: string, right: string): number {
-  if (left === right) return 0;
-  if (type === "string") return left < right ? -1 : 1;
-  if (type === "bool") return left === "false" ? -1 : 1;
-  return BigInt(left) < BigInt(right) ? -1 : 1;
 }
 
 function printUnknownText(reader: BinaryReader, depth: number, limit: number, lines: string[], end?: number, budget = 10): void {

@@ -2237,16 +2237,16 @@ function encodeMapField(
   recursionLimit: number,
 ): void {
   assertMapValue(entries, field.name);
-  const keys = Object.keys(entries);
   const keyType = field.mapKeyType!;
-  if (options.deterministic) keys.sort((left, right) => compareMapKey(keyType, left, right));
+  const names = Object.keys(entries);
+  const keys = options.deterministic ? sortedMapKeys(keyType, names) : names;
   const { key: keyField, value: valueField } = getMapEntryFields(field);
   for (const key of keys) {
     writer.writeTag(field.number, 2);
     const frame = writer.beginDelimited();
-    const keyValue = convertMapKey(keyType, key);
+    const keyValue = typeof key === "string" && keyType !== "string" ? convertMapKey(keyType, key) : key;
     writeFieldValue(writer, schema, keyField, keyValue, options, depth, recursionLimit);
-    const value = entries[key];
+    const value = entries[String(key)];
     if (value !== undefined && value !== null) {
       writeFieldValue(writer, schema, valueField, value, options, depth, recursionLimit);
     }
@@ -2297,19 +2297,48 @@ export function assertOneofSelections(descriptor: MessageDescriptor, value: Mess
   }
 }
 
-function convertMapKey(type: ScalarType, key: string): unknown {
-  if (type === "string") return key;
-  if (type === "bool") return key === "true";
-  if (["int64", "uint64", "sint64", "fixed64", "sfixed64"].includes(type)) return BigInt(key);
-  return Number(key);
+type MapKeyType = NonNullable<FieldDescriptor["mapKeyType"]>;
+type MapKeyValue<T extends MapKeyType> = T extends "string" ? string
+  : T extends "bool" ? boolean : T extends `${string}64` ? bigint : number;
+
+/** Message keys must round-trip exactly. Only ProtoJSON input can normalize decimal aliases. */
+export function convertMapKey<T extends MapKeyType>(type: T, key: string, source?: "message" | "json"): MapKeyValue<T>;
+export function convertMapKey(type: MapKeyType, key: string, source = "message"): MapKeyValue<MapKeyType> {
+  if (type === "string") {
+    assertWellFormed(key);
+    return key;
+  }
+  if (type === "bool") {
+    if (key !== "true" && key !== "false") {
+      throw new WireFormatError(`Invalid bool map key ${JSON.stringify(key)}.`);
+    }
+    return key === "true";
+  }
+  const decimal = source === "json" ? /^-?\d+$/ : /^(?:0|-?[1-9]\d*)$/;
+  if (!decimal.test(key)) {
+    throw new WireFormatError(`Invalid integer map key ${JSON.stringify(key)} for ${type}.`);
+  }
+  if (type === "uint32" || type === "fixed32") {
+    return requireUnsigned32(Number(key), "key");
+  }
+  if (type === "uint64" || type === "fixed64") {
+    return requireUint64(BigInt(key), "key");
+  }
+  if (type.endsWith("64")) {
+    return requireInt64(BigInt(key), "key");
+  }
+  return requireInt32(Number(key), "key");
 }
 
-function compareMapKey(type: ScalarType, left: string, right: string): number {
-  if (type === "string") return compareUtf8(left, right);
-  if (type === "bool") return compareText(left, right);
-  const a = convertMapKey(type, left) as number | bigint;
-  const b = convertMapKey(type, right) as number | bigint;
-  return a < b ? -1 : a > b ? 1 : compareText(left, right);
+/** Convert numeric keys once before sorting. The validated keys retain their original property names. */
+function sortedMapKeys(type: MapKeyType, names: string[]): MapKeyValue<MapKeyType>[] {
+  if (type === "string") { return names.sort(compareUtf8); }
+  return names.map((name) => convertMapKey(type, name)).sort(compareMapKeys);
+}
+
+export function compareMapKeys(left: MapKeyValue<MapKeyType>, right: MapKeyValue<MapKeyType>): number {
+  if (left === right) { return 0; }
+  return left < right ? -1 : 1;
 }
 
 function compareText(left: string, right: string): number {

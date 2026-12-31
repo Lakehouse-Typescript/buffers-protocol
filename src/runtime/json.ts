@@ -10,7 +10,7 @@ import { resolveMessageDescriptor } from "./registry.js";
 import { ExtensionSet } from "./extensions.js";
 import { shortestFloat } from "./float.js";
 import {
-  assertInitialized, assertWellFormed, createMessage, decodeMessage, encodeMessage, getFieldValue,
+  assertInitialized, assertWellFormed, compareMapKeys, convertMapKey, createMessage, decodeMessage, encodeMessage, getFieldValue,
   MAX_MESSAGE_RECURSION, type MessageValue, WireFormatError,
 } from "./wire.js";
 
@@ -179,12 +179,12 @@ function messageToJson(
     if (fieldValue === undefined || fieldValue === null) continue;
     if (field.mapKeyType !== undefined) {
       const entries = Object.entries(fieldValue as Record<string, unknown>)
-        .map(([key, item]) => [parseMapKey(field.mapKeyType!, key), item] as const);
+        .map(([key, item]) => [convertMapKey(field.mapKeyType!, key), item] as const);
       if (entries.length === 0 && !options.emitDefaultValues) continue;
-      if (options.sortMapKeys) entries.sort(([left], [right]) => compareMapKey(field.mapKeyType!, left, right));
+      if (options.sortMapKeys) { entries.sort(([left], [right]) => compareMapKeys(left, right)); }
       const mapOutput: { [key: string]: JsonValue } = {};
       for (const [key, mapValue] of entries) {
-        setJson(mapOutput, key, fieldValueToJson(schema, field, mapValue, options, depth + 1, recursionLimit));
+        setJson(mapOutput, String(key), fieldValueToJson(schema, field, mapValue, options, depth + 1, recursionLimit));
       }
       setJson(output, jsonName, mapOutput);
       continue;
@@ -308,7 +308,7 @@ function messageFromJson(
         if (item === null && !isNullJsonValueField(field.type)) {
           throw new WireFormatError(`Map field ${field.name} cannot contain null values.`);
         }
-        const normalizedKey = parseMapKey(field.mapKeyType, keyValue);
+        const normalizedKey = String(convertMapKey(field.mapKeyType, keyValue, "json"));
         if (options.isUnordered && normalizedKey !== keyValue) throw new KeyOrderNeeded();
         if (seenKeys?.has(normalizedKey)) {
           throw new WireFormatError(`Duplicate JSON map key ${JSON.stringify(normalizedKey)} in ${fullName}.${field.name}.`);
@@ -932,33 +932,6 @@ function snakeToCamel(name: string): string {
 
 function camelToSnake(name: string): string {
   return name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
-}
-
-function compareMapKey(type: NonNullable<FieldDescriptor["mapKeyType"]>, left: string, right: string): number {
-  if (left === right) return 0;
-  if (type === "bool") return left === "false" ? -1 : 1;
-  if (type !== "string") {
-    const a = BigInt(left);
-    const b = BigInt(right);
-    return a < b ? -1 : a > b ? 1 : 0;
-  }
-  return left < right ? -1 : 1;
-}
-
-function parseMapKey(type: NonNullable<FieldDescriptor["mapKeyType"]>, value: string): string {
-  if (type === "string") return validateUnicode(value);
-  if (type === "bool") {
-    if (value !== "true" && value !== "false") throw new WireFormatError(`Invalid bool map key ${JSON.stringify(value)}.`);
-    return value;
-  }
-  if (!/^-?\d+$/.test(value)) throw new WireFormatError(`Invalid integer map key ${JSON.stringify(value)}.`);
-  const integer = BigInt(value);
-  const unsigned = type.startsWith("u") || type === "fixed32" || type === "fixed64";
-  const bits = type.endsWith("64") ? 64n : 32n;
-  const minimum = unsigned ? 0n : -(1n << (bits - 1n));
-  const maximum = unsigned ? (1n << bits) - 1n : (1n << (bits - 1n)) - 1n;
-  if (integer < minimum || integer > maximum) throw new WireFormatError(`Map key is outside the ${type} range.`);
-  return integer.toString();
 }
 
 function parseJsonInteger(value: unknown): bigint {
