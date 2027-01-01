@@ -22,6 +22,10 @@ test('generated scalar codecs match the general codec', async (t) => {
       repeated sint32 packed = 16; repeated fixed64 unpacked = 17 [packed = false];
       repeated string strings = 18; repeated bytes blobs = 19;
     }
+    message PackedNumbers {
+      repeated float f = 1; repeated double d = 2; repeated fixed32 u = 3;
+      repeated sfixed32 i = 4; repeated fixed64 big = 5; repeated sfixed64 signed = 6;
+    }
     message Optional { optional string value = 1; }
     message Nested { Scalars value = 1; }
     message Choice { oneof choice { string text = 1; bytes raw = 2; } }
@@ -47,6 +51,22 @@ test('generated scalar codecs match the general codec', async (t) => {
   const output = join(root, 'binary_pb.js');
   await writeFile(output, javascript);
   const generated = await import(pathToFileURL(output).href);
+  const numbers = { f: [-0, 1.5, Infinity], d: [Number.MIN_VALUE, -Infinity, NaN],
+    u: [0, 0xffffffff], i: [-2147483648, 2147483647], big: [0n, (1n << 64n) - 1n], signed: [-(1n << 63n), 1n] };
+  const block = encodeMessage(schema, 'binarytest.PackedNumbers', numbers);
+  assert.deepEqual(generated.PackedNumbers.encode(numbers), block);
+  // Start off alignment, interleave an empty segment and an unpacked zero, then repeat every segment.
+  const packedSegments = Uint8Array.of(0, ...block, 10, 0, 13, 0, 0, 0, 0, ...block).subarray(1);
+  for (const decode of [generated.PackedNumbers.decode, (bytes) => decodeMessage(schema, 'binarytest.PackedNumbers', bytes)]) {
+    const actual = decode(packedSegments);
+    for (const [key, values] of Object.entries(numbers)) {
+      assert.deepEqual(actual[key], [...values, ...(key === 'f' ? [0] : []), ...values]);
+    }
+    for (const [index, type] of ['float', 'double', 'fixed32', 'sfixed32', 'fixed64', 'sfixed64'].entries()) {
+      // The next valid field must not be used to complete a partial element.
+      assert.throws(() => decode(Uint8Array.of(index * 8 + 10, 1, 0, 13, 0, 0, 0, 0)), new RegExp('Truncated ' + type));
+    }
+  }
   for (const value of ['\ufeff', '\ufeffhello', '\ufeff\ufeffhello', 'hello\ufeffworld']) {
     const bytes = encodeMessage(schema, 'binarytest.Scalars', { stringValue: value, strings: [value] });
     const decoded = generated.Scalars.decode(bytes);

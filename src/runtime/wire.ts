@@ -239,6 +239,14 @@ class Writer {
   }
 }
 
+type FixedScalar = "fixed32" | "sfixed32" | "float" | "fixed64" | "sfixed64" | "double";
+
+function isFixedScalar(type: FieldType): type is FixedScalar {
+  if (typeof type !== "string") return false;
+  const wire = scalarWireType(type);
+  return wire === 1 || wire === 5;
+}
+
 class Reader {
   private offset = 0;
   private limit: number;
@@ -502,6 +510,23 @@ class Reader {
     // Buffer.slice() aliases its input. Plain Uint8Arrays can copy directly.
     if (this.bytes.constructor === Uint8Array) return this.bytes.slice(start, end);
     return new Uint8Array(this.bytes.subarray(start, end));
+  }
+
+  /** Decode the remaining bytes of a packed segment, even at unaligned offsets. */
+  readPackedFixed(type: FixedScalar, values: unknown[]): void {
+    const width = scalarWireType(type) === 5 ? 4 : 8;
+    if (this.remaining % width !== 0) throw new WireFormatError(`Truncated ${type} value.`);
+    const view = this.dataView(), end = this.limit;
+    let i = this.offset;
+    switch (type) {
+      case "float": while (i < end) { values.push(view.getFloat32(i, true)); i += 4; } break;
+      case "double": while (i < end) { values.push(view.getFloat64(i, true)); i += 8; } break;
+      case "fixed32": while (i < end) { values.push(view.getUint32(i, true)); i += 4; } break;
+      case "sfixed32": while (i < end) { values.push(view.getInt32(i, true)); i += 4; } break;
+      case "fixed64": while (i < end) { values.push(view.getBigUint64(i, true)); i += 8; } break;
+      case "sfixed64": while (i < end) { values.push(view.getBigInt64(i, true)); i += 8; } break;
+    }
+    this.offset = i;
   }
 
   readFixed32(): number {
@@ -1495,11 +1520,9 @@ function decodePlannedMessage(
 function readPackedScalars(reader: Reader, type: ScalarType, values: unknown[]): void {
   const frame = reader.enterDelimited();
   switch (type) {
-    case "float":
-      while (!reader.done) values.push(reader.readFloat32());
-      break;
-    case "double":
-      while (!reader.done) values.push(reader.readFloat64());
+    case "fixed32": case "sfixed32": case "float":
+    case "fixed64": case "sfixed64": case "double":
+      reader.readPackedFixed(type, values);
       break;
     case "uint32":
       while (!reader.done) values.push(reader.readUint32());
@@ -1772,6 +1795,7 @@ function decodePackedField(
   const values = extension === undefined
     ? result[field.propertyName] as unknown[]
     : getExtensionValues(result, extension);
+  if (isFixedScalar(field.type)) return reader.readPackedFixed(field.type, values);
   while (!reader.done) {
     const start = reader.position;
     const value = readScalarValue(reader, field.type);
@@ -1912,7 +1936,15 @@ function writeFieldValue(
 function writePackedValues(writer: Writer, field: FieldDescriptor, values: readonly unknown[]): void {
   writer.writeTag(field.number, 2);
   const frame = writer.beginDelimited();
-  for (const value of values) writeScalarValue(writer, field, value);
+  switch (field.type) {
+    case "float": for (const value of values) writer.writeFloat32(requireNumber(value, field.name)); break;
+    case "double": for (const value of values) writer.writeFloat64(requireNumber(value, field.name)); break;
+    case "fixed32": for (const value of values) writer.writeFixed32(requireUnsigned32(value, field.name)); break;
+    case "sfixed32": for (const value of values) writer.writeSFixed32(requireInt32(value, field.name)); break;
+    case "fixed64": for (const value of values) writer.writeFixed64(requireUint64(value, field.name)); break;
+    case "sfixed64": for (const value of values) writer.writeSFixed64(requireInt64(value, field.name)); break;
+    default: for (const value of values) writeScalarValue(writer, field, value);
+  }
   writer.endDelimited(frame);
 }
 

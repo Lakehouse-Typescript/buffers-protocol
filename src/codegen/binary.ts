@@ -136,11 +136,15 @@ function renderFieldDecode(field: FieldDescriptor, enums: ReadonlyMap<string, En
     lines.push(
       `case ${field.number * 8 + 2}: {`,
       `  const frame = reader.enterDelimited();`,
-      `  while (!reader.done) {`,
-      `    const decoded = ${readScalar(scalar, "reader", field)};`,
-      ...(check === undefined ? [] : [`    ${check}`]),
-      `    ${assign("decoded")}`,
-      `  }`,
+      ...(wireType(scalar) === 1 || wireType(scalar) === 5
+        ? [`  reader.readPackedFixed("${scalar}", ${target});`]
+        : [
+          `  while (!reader.done) {`,
+          `    const decoded = ${readScalar(scalar, "reader", field)};`,
+          ...(check === undefined ? [] : [`    ${check}`]),
+          `    ${assign("decoded")}`,
+          `  }`,
+        ]),
       `  reader.leaveDelimited(frame);`,
       `  break;`, `}`,
     );
