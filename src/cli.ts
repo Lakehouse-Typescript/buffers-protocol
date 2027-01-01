@@ -227,7 +227,7 @@ Options:
       --fast-binary[=true|false]
                              Generate specialized binary codecs (default: true)
   -h, --help                 Show this help
-      --version              Show the package version
+      --version              Print the installed version
   --                         Treat remaining arguments as file names
 
 Example:

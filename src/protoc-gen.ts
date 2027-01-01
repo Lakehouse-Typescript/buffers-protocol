@@ -17,7 +17,7 @@ The plugin reads a CodeGeneratorRequest from stdin and writes a CodeGeneratorRes
 
 Options:
   -h, --help  Show this help
-  --version   Print the package version
+  --version   Print the installed version
 
 Example:
   protoc --protobuf-typescript_out=generated orders.proto`);

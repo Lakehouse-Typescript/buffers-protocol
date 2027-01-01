@@ -1,11 +1,11 @@
 # Buffers Protocol features
 
-[Quick start](README.md#quick-start) · [buffers-protocol](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
 
 ## Compile schemas
 
 - Parse Proto2, Proto3 and Editions files and resolve their imports.
-- Use compiler diagnostics to report unresolved types and source locations.
+- Use the source locations in compiler diagnostics to find and resolve type references.
 
 ## Generate TypeScript
 

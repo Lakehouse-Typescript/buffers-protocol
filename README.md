@@ -12,7 +12,7 @@ npm install buffers-protocol
 
 ## Quick start
 
-Create a `proto` directory and save this schema as `proto/shop.proto`. Each order has a 64-bit ID. The `oneof` field holds either a card token or an invoice number.
+Generate TypeScript for a shop order and check how its 64-bit ID appears in JSON. Create a `proto` directory and save this schema as `proto/shop.proto`. Each order has a 64-bit ID. The `oneof` field holds either a card token or an invoice number.
 
 ```proto
 syntax = "proto3";
@@ -81,7 +81,7 @@ writer. See [forwarding across schema versions](GUIDE.md#forwarding-across-schem
 
 ## Command line
 
-Use `npx buffers-protocol --help` for options and `npx buffers-protocol --version` to check the installed version.
+Run `npx buffers-protocol --help` to see available options. Run `npx buffers-protocol --version` to check the installed version.
 
 Use `npx protoc-gen-protobuf-typescript --help` when generating code through `protoc`. The [integer round trip](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#keep-64-bit-identifiers) checks repeated `int64` values against Arrow and Avro.
 
@@ -89,7 +89,20 @@ Use `npx protoc-gen-protobuf-typescript --help` when generating code through `pr
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `buffers-protocol` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `buffers-protocol`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+Run `npm run` to list the other tools. For example, `npm run --silent cli:protoc-gen-protobuf-typescript -- --help` shows the options for `protoc-gen-protobuf-typescript`.
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `buffers-protocol` from that project.
 
 ```sh
 npm install

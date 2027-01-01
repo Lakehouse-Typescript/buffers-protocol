@@ -1,6 +1,8 @@
 # Protocol Buffers schemas, codecs and diagnostics
 
-[Quick start](README.md) · [Compile a schema at runtime](#compile-a-schema-at-runtime) · [Generated code](#generated-code) · [ProtoJSON](#protojson) · [TextFormat](#textformat) · [Schema descriptors](#schema-descriptors) · [Numeric batches](#numeric-batches)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Compile a schema at runtime](#compile-a-schema-at-runtime) · [Generated code](#generated-code) · [ProtoJSON](#protojson) · [TextFormat](#textformat) · [Schema descriptors](#schema-descriptors) · [Numeric batches](#numeric-batches)
 
 ## Compile a schema at runtime
 
