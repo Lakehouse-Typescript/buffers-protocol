@@ -2,7 +2,7 @@
 
 Turn `.proto` files into TypeScript functions that encode and decode Protocol Buffers messages. You can also compile schemas at runtime. The package includes a JavaScript runtime and a `protoc` plugin for Proto2, Proto3 and Editions.
 
-Node.js 20+ · [`buffers-protocol` on npm](https://www.npmjs.com/package/buffers-protocol) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 20+ · [`buffers-protocol` on npm](https://www.npmjs.com/package/buffers-protocol) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/buffers-protocol/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Install
 
@@ -86,3 +86,15 @@ Use `npx buffers-protocol --help` for options and `npx buffers-protocol --versio
 Use `npx protoc-gen-protobuf-typescript --help` when generating code through `protoc`. The [integer round trip](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#keep-64-bit-identifiers) checks repeated `int64` values against Arrow and Avro.
 
 [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `buffers-protocol` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/buffers-protocol" --version
+```

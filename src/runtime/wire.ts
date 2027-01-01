@@ -15,7 +15,7 @@ export const unknownFieldsSymbol: unique symbol = Symbol.for("buffers-protocol.u
 // An unknown field may be a future oneof alternative. Keep its position
 // with the fragments so plain-object adapters can pass the array through.
 const oneofPositions = Symbol.for("buffers-protocol.oneof-positions");
-type UnknownFields = readonly Uint8Array[] & { [oneofPositions]?: Map<string, number> };
+export type UnknownFields = readonly Uint8Array[] & { [oneofPositions]?: Map<string, number> };
 export const DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 export const MAX_MESSAGE_RECURSION = 512;
 /** The nesting limit of generated code, and the default of the general codec. */
