@@ -1,4 +1,4 @@
-# Buffers Protocol
+# Buffers Protocol - Generate TypeScript codecs from Protocol Buffers schemas
 
 Turn `.proto` files into TypeScript functions that encode and decode Protocol Buffers messages. You can also compile schemas at runtime. The package includes a JavaScript runtime and a `protoc` plugin for Proto2, Proto3 and Editions.
 
